@@ -113,3 +113,52 @@ def test_baseline_epoch_schedule_without_explicit_updates(values, tmp_path):
     assert cfg.training.max_updates == 6
     assert cfg.offline_baseline.dycon_weight == 0
     assert cfg.offline_baseline.clip_epsilon == 0.2
+
+
+def test_explicit_offline_training_modes(values, tmp_path):
+    root = Path(__file__).parents[1]
+    grpo = yaml.safe_load((root / "RL/experiments/grpo-offline-k3-smoke.yaml").read_text())
+
+    dycon = Config.model_validate({**grpo, "training_mode": "offline_dycon_only"})
+    assert dycon.training_mode == "offline_dycon_only"
+
+    mixed_raw = copy.deepcopy(grpo)
+    mixed_raw["training_mode"] = "offline_mixed"
+    mixed_raw["offline_baseline"] = {
+        "dataset": str(tmp_path), "dycon_weight": 0.5, "baseline_weight": 0.5,
+    }
+    mixed = Config.model_validate(mixed_raw)
+    assert mixed.training_mode == "offline_mixed"
+    assert schedule_contract(mixed) == schedule_contract(Config.model_validate({k: v for k, v in mixed_raw.items() if k != "training_mode"}))
+
+    baseline_raw = copy.deepcopy(values)
+    baseline_raw["algorithm"] = {"name": "offline_baseline_grpo_v1"}
+    baseline_raw["offline_baseline"] = {
+        "dataset": str(tmp_path), "dycon_weight": 0.0, "baseline_weight": 1.0,
+    }
+    baseline = Config.model_validate({**baseline_raw, "training_mode": "offline_baseline_only"})
+    assert baseline.training_mode == "offline_baseline_only"
+
+    with pytest.raises(ValueError, match="conflicts"):
+        Config.model_validate({**grpo, "training_mode": "offline_baseline_only"})
+
+
+def test_online_mixed_training_mode_inference():
+    from types import SimpleNamespace
+    from RL.config import OnlineBootstrap, _infer_training_mode
+
+    algorithm = SimpleNamespace(name="online_bootstrap_grpo_v1")
+    options = OnlineBootstrap.model_validate({"tasks": ["task-1"], "initial_estimator": "estimator"})
+    assert _infer_training_mode(algorithm, None, options) == "online_mixed"
+
+    options.baseline_weight = 0.0
+    assert _infer_training_mode(algorithm, None, options) is None
+
+
+def test_legacy_training_mode_is_inferred_without_changing_schedule(values):
+    root = Path(__file__).parents[1]
+    raw = yaml.safe_load((root / "RL/experiments/grpo-offline-k3-smoke.yaml").read_text())
+    legacy = Config.model_validate(raw)
+    declared = Config.model_validate({**raw, "training_mode": "offline_dycon_only"})
+    assert legacy.training_mode == "offline_dycon_only"
+    assert schedule_contract(legacy) == schedule_contract(declared)

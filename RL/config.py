@@ -559,8 +559,36 @@ def _resolve_policy_objective(raw):
     return raw
 
 
+def _infer_training_mode(algorithm, offline_baseline, online_bootstrap):
+    if algorithm is None:
+        return None
+    if algorithm.name == "online_bootstrap_grpo_v1":
+        if (online_bootstrap is not None and online_bootstrap.dycon_weight > 0
+                and online_bootstrap.baseline_weight > 0):
+            return "online_mixed"
+        return None
+    if algorithm.name == "offline_baseline_grpo_v1":
+        if (offline_baseline is not None and offline_baseline.dycon_weight == 0
+                and offline_baseline.baseline_weight > 0):
+            return "offline_baseline_only"
+        return None
+    if algorithm.name == "offline_grpo_k3_v1":
+        if offline_baseline is None:
+            return "offline_dycon_only"
+        dycon_weight = offline_baseline.dycon_weight
+        baseline_weight = offline_baseline.baseline_weight
+        if dycon_weight > 0 and baseline_weight > 0:
+            return "offline_mixed"
+        if dycon_weight > 0 and baseline_weight == 0:
+            return "offline_dycon_only"
+        if dycon_weight == 0 and baseline_weight > 0:
+            return "offline_baseline_only"
+    return None
+
+
 class Config(Strict):
     schema_version: Literal[1, 2]
+    training_mode: Literal["offline_baseline_only", "offline_dycon_only", "offline_mixed", "online_mixed"] | None = None
     run: Run
     model: Model
     lora: Lora | None = None
@@ -592,6 +620,15 @@ class Config(Strict):
         online = self.algorithm is not None and self.algorithm.name == "online_bootstrap_grpo_v1"
         baseline = self.algorithm is not None and self.algorithm.name == "offline_baseline_grpo_v1"
         key_step = self.algorithm is not None and self.algorithm.name == "key_step_grpo_v1"
+        inferred_mode = _infer_training_mode(self.algorithm, self.offline_baseline, self.online_bootstrap)
+        if self.training_mode is None:
+            self.training_mode = inferred_mode
+        elif self.training_mode != inferred_mode:
+            raise ValueError(f"training_mode={self.training_mode} conflicts with configured algorithm/data blocks; expected {inferred_mode}")
+        if self.training_mode == "offline_mixed" and self.grpo is None:
+            raise ValueError("offline_mixed requires DyCon GRPO and positive offline baseline and DyCon weights")
+        if self.training_mode == "online_mixed" and self.online_bootstrap is None:
+            raise ValueError("online_mixed requires positive online DyCon and baseline weights")
         if key_step != (self.key_steps is not None):
             raise ValueError("key_step_grpo_v1 requires only its explicit key_steps block")
         if key_step:
