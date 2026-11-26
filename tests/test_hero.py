@@ -97,7 +97,7 @@ def test_metadata_reference_detects_changes_by_stat(tmp_path):
         check_reference(ref)
 
 
-def test_external_store_pins_config_id_and_streams_without_layer_hashes(tmp_path, monkeypatch):
+def test_external_store_uses_manifest_id_and_streams_without_layer_hashes(tmp_path, monkeypatch):
     import json
     from core.io import sha256
     from runtime.images.nas import NasImageStore
@@ -118,7 +118,7 @@ def test_external_store_pins_config_id_and_streams_without_layer_hashes(tmp_path
         'image_stores': {'shared': {'root': str(shared), 'verification': 'published_sizes'}}}}
     store = NasImageStore(cfg, {'external_store': 'shared', 'manifest': 'images/task.json',
                                'manifest_sha256': sha256(record), 'image_id': manifest_id, 'config_digest': config_id})
-    assert store.image_id == config_id
+    assert store.image_id == manifest_id
     assert store.deep is False
     monkeypatch.setattr('runtime.images.oci.sha256', lambda p: pytest.fail('No full blob hashing'))
     assert len(store.verify(deep=False)) == 2
@@ -143,3 +143,59 @@ def test_snapshot_optional_defaults_match_canonical_catalog(tmp_path):
     cfg = {'project_root': str(tmp_path), 'benchmark': {'snapshot_ref': 'snapshot.json'}}
     context = execution_context(cfg, {'key': Task.model_validate(raw).model_dump()})
     assert context['evaluator'] == 'hero-mixed-gold-v1'
+
+
+def test_no_review_uses_hero_multi_upstream_verdict(tmp_path):
+    from benchmark_evaluation.hero import upstream_verdict
+    task = {**row(), 'source_dataset': 'multi_swe'}
+    result = upstream_verdict({}, task, {'returncode': 0, 'output': '+ cd /repo\n'},
+                              tmp_path / 'log', 'gold')
+    assert result['resolved'] is True
+    assert result['parsed_expected_tests'] is False
+
+
+def test_no_review_timeout_is_error_and_gym_uses_official_grader(tmp_path, monkeypatch):
+    from benchmark_evaluation import hero
+    task = {**row(), 'source_dataset': 'swe_gym', 'patch': 'gold patch'}
+    with pytest.raises(RuntimeError, match='timed out'):
+        hero.upstream_verdict({}, task, {'returncode': 124, 'output': ''}, tmp_path / 'log', 'gold')
+    def grader(cfg, original, action, **kw):
+        assert action == 'grade'
+        assert original is task
+        assert kw['patch'] == 'gold patch'
+        return {'resolved': False, 'tests_status': {}}
+    monkeypatch.setattr(hero, 'upstream', grader)
+    assert hero.upstream_verdict({}, task, {'returncode': 0, 'output': ''},
+                                tmp_path / 'log', 'gold')['resolved'] is False
+
+
+def test_no_review_execution_exception_is_error(tmp_path):
+    from benchmark_evaluation import hero
+    from catalog.hero import file_reference
+    metadata = tmp_path / 'evaluation.json'
+    write_json(metadata, {})
+    task = {'instance_id': 'org__repo-1', 'instance': {
+        'source_dataset': 'multi_swe', 'hero_evaluation': file_reference(metadata)}}
+    class Factory:
+        def create(self, *args):
+            raise RuntimeError('container execution failed')
+    cfg = {'benchmark': {'hero_review_enabled': False}}
+    result = hero._one(cfg, Factory(), tmp_path / 'run', tmp_path / 'output', 'task', task, 'gold')
+    assert result['status'] == 'error'
+    assert result['resolved'] is None
+    assert result['review_enabled'] is False
+
+
+def test_no_review_prepare_skips_extra_script_evidence_checks(tmp_path, monkeypatch):
+    from benchmark_evaluation import hero
+    from catalog.hero import file_reference
+    path = tmp_path / 'evaluation.json'
+    write_json(path, {'source_dataset': 'swe_gym'})
+    cfg = {'benchmark': {'backend': 'hero640', 'hero_review_enabled': False},
+           'selection_sha256': 'selection', 'selection': {'task_keys': ['task'], 'tasks': {
+               'task': {'instance': {'hero_evaluation': file_reference(path)}}}}}
+    monkeypatch.setattr(hero, 'upstream', lambda *a: [{'script': 'raw upstream script'}])
+    monkeypatch.setattr(hero, 'instrument_gym', lambda *a: pytest.fail('Review is disabled'))
+    result = hero.prepare({'config': cfg, 'run': tmp_path / 'run', 'plan': {'operation': 'harness'}})
+    assert result['review_enabled'] is False
+    assert read_json(tmp_path / 'run/harness/gold-plan.json')['review_enabled'] is False

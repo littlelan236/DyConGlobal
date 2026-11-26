@@ -12,6 +12,7 @@ paths:
 benchmark:
   backend: hero640
   snapshot_ref: catalog/hero/hero640-ready-20261126/snapshot.json
+  hero_review_enabled: false
   partition: null
 model:
   path: /VM/wangtianyi/DyConGlobal/models/Qwen3.5-9B

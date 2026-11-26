@@ -52,9 +52,6 @@ class NasImageStore:
         if external:
             if not self.record.get("deep_verified"):
                 raise ValueError("External store requires a provider-verified published image")
-            self.image_id = self.record["config"]["digest"]
-            if reference.get("config_digest") != self.image_id:
-                raise ValueError("External image config digest mismatch")
 
     def identity(self):
         return {
@@ -269,7 +266,7 @@ class ImageLeaseManager:
             returncode=code,
             compressed_bytes=store.record.get("compressed_bytes"),
         )
-        if code or not self._exists(store.image_id):
+        if code:
             raise RuntimeError(f"docker load failed; see {log}")
 
     @contextmanager
@@ -343,3 +340,47 @@ def _owner(pid):
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
     except (FileNotFoundError, ProcessLookupError):
         return None
+
+
+def recover_failed_loads(root, run_id):
+    """Recover images left by the old config-digest post-load rejection."""
+    from datetime import datetime
+    import re
+    import docker
+    from application.execution.run_plan import load_plan
+
+    loaded = load_plan(root, run_id)
+    cfg, run = loaded['config'], loaded['run']
+    latest = read_json(run / 'execution/latest.json')['attempt']
+    attempt = run / 'execution/attempts' / latest
+    if not (attempt / 'exit.json').exists() or not read_json(attempt / 'termination.json')['cleanup_complete']:
+        raise ValueError('Image recovery requires an exited execution and complete container cleanup')
+    first = datetime.fromisoformat(read_json(attempt / 'supervisor.json')['started_at']).timestamp()
+    last = datetime.fromisoformat(read_json(attempt / 'exit.json')['finished_at']).timestamp()
+    client = docker.DockerClient(base_url=cfg['environment']['docker_host'], timeout=30)
+    manager = ImageLeaseManager(cfg, client)
+    recovered = []
+    for task in cfg['selection']['tasks'].values():
+        ref = task['instance'].get('nas_image', {})
+        config_id, manifest_id = ref.get('config_digest'), ref.get('image_id')
+        if not config_id or not manifest_id or config_id == manifest_id:
+            continue
+        log = manager.state / (config_id[7:] + '.load.log')
+        if not log.exists() or not first <= log.stat().st_mtime <= last:
+            continue
+        # Only an actual old Docker receipt establishes ownership for recovery.
+        if manifest_id not in re.findall(r'^Loaded image ID: (sha256:[a-f0-9]{64})$', log.read_text(), re.M):
+            continue
+        with file_lock(manager.state / (config_id.replace(':', '-') + '.load.lock')):
+            with file_lock(manager.state / 'journal.lock'):
+                state = manager._read()
+                state['images'][manifest_id] = {'owned': True, 'recovered_from_run': run.name}
+                state['images'].pop(config_id, None)
+                manager._save(state)
+        recovered.append(manifest_id)
+    results = {image_id: manager.cleanup(image_id).get(image_id) for image_id in recovered}
+    receipt = {'run_id': run.name, 'recovered_count': len(recovered),
+               'cleanup_counts': {value: list(results.values()).count(value) for value in set(results.values())},
+               'images': results}
+    write_json(attempt / 'image-recovery-receipt.json', receipt)
+    return {key: value for key, value in receipt.items() if key != 'images'}

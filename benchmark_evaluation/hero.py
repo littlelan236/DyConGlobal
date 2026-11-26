@@ -20,9 +20,9 @@ from runtime.containers.factory import ContainerFactory, TaskContext
 POLICY = 'hero-mixed-gold-v1'
 
 
-def upstream(cfg, row, action, log=''):
+def upstream(cfg, row, action, log='', **kwargs):
     payload = {'runtime_root': cfg['execution_context']['runtime_root'],
-               'instance': row, 'action': action, 'log': log}
+               'instance': row, 'action': action, 'log': log, **kwargs}
     completed = subprocess.run([sys.executable, '-m', 'benchmark_evaluation.hero_worker'],
         input=json.dumps(payload), text=True, capture_output=True,
         cwd=cfg['project_root'], timeout=45)
@@ -37,6 +37,23 @@ def test_names(value):
     if not isinstance(result, list) or any(not isinstance(x, str) for x in result):
         raise ValueError('Expected a list of test names')
     return result
+
+
+def review_enabled(cfg):
+    return cfg.get('benchmark', {}).get('hero_review_enabled', True)
+
+
+def upstream_verdict(cfg, row, execution, log_path, mode):
+    """Return the source grader's verdict; execution exceptions stay errors."""
+    if execution['returncode'] in {124, 137, 143}:
+        raise RuntimeError('Evaluation timed out or was killed: ' + str(execution['returncode']))
+    if row['source_dataset'] == 'swe_gym':
+        report = upstream(cfg, row, 'grade', log_path=str(log_path.resolve()),
+                          patch=row['patch'] if mode == 'gold' else '')
+    else:
+        from benchmark_evaluation.hero_upstream import prebuilt_report_from_log
+        report = prebuilt_report_from_log(row, execution['output'], execution['returncode'])
+    return report
 
 
 def verdict(row, status, returncode):
@@ -81,16 +98,19 @@ def prepare(loaded):
         canaries.setdefault(family, key)
     scripts = upstream(cfg, rows, 'script')
     for row, compiled in zip(rows, scripts):
-        if row['source_dataset'] == 'swe_gym':
+        if row['source_dataset'] == 'swe_gym' and review_enabled(cfg):
             instrument_gym(compiled['script'])
     request = {'schema_version': 1, 'mode': 'gold', 'eval_id': 'gold', 'policy': POLICY,
                'selection_sha256': cfg['selection_sha256'], 'canary_task_keys': list(canaries.values())}
+    if not review_enabled(cfg):
+        request['review_enabled'] = False
     path = run / 'harness/gold-plan.json'
     with file_lock(run / 'harness/prepare.lock', nonblocking=True):
         if path.exists() and read_json(path) != request:
             raise ValueError('Gold selection is already frozen')
         write_json(path, request)
     return {'run_id': run.name, 'task_count': len(tasks), 'baseline_canaries': len(canaries),
+            'review_enabled': review_enabled(cfg),
             'plan': str(path), 'start': f'dycon run start {run.name} --detach'}
 
 
@@ -133,14 +153,18 @@ def _one(cfg, factory, run, output, key, task, mode):
     iid = task['instance_id']
     directory = output / 'subjects' / mode / iid
     report_path = directory / 'report.json'
+    review = review_enabled(cfg)
     if report_path.exists():
         saved = read_json(report_path)
         if saved.get('policy') != POLICY or saved.get('mode') != mode:
             raise ValueError('Existing gold result identity differs')
+        if saved.get('review_enabled', True) != review:
+            raise ValueError('Existing gold result uses another review mode')
         return saved
     directory.mkdir(parents=True, exist_ok=True)
     result = {'instance_id': iid, 'task_key': key, 'source_dataset': instance['source_dataset'],
-              'mode': mode, 'policy': POLICY, 'resolved': None, 'status': 'Review', 'started_at': now()}
+              'mode': mode, 'policy': POLICY, 'resolved': None,
+              'status': 'Review' if review else 'error', 'review_enabled': review, 'started_at': now()}
     container = None
     started = time.monotonic()
     try:
@@ -164,8 +188,9 @@ def _one(cfg, factory, run, output, key, task, mode):
                 raise RuntimeError('Gold patch apply failed')
         script = upstream(cfg, row, 'script')['script']
         if row['source_dataset'] == 'swe_gym':
-            script = instrument_gym(script)
-        else:
+            if review:
+                script = instrument_gym(script)
+        elif review:
             # This official test runner applies its own test patch exactly once.
             inspected = factory.execute(container, 'cat /home/test-run.sh', 15)
             (directory / 'test-run.sh').write_text(inspected['output'])
@@ -184,19 +209,26 @@ def _one(cfg, factory, run, output, key, task, mode):
                                     cfg['timeouts']['evaluation_seconds'])
         log = execution['output']
         (directory / 'test_output.txt').write_text(log)
-        parsed = upstream(cfg, row, 'parse', log)['status']
-        judgement = verdict(row, parsed, execution['returncode'])
-        write_json(directory / 'test-status.json', parsed)
-        result.update(judgement, parsed_test_count=len(parsed),
-                      status='completed' if judgement['resolved'] is not None else 'Review')
+        if review:
+            parsed = upstream(cfg, row, 'parse', log)['status']
+            judgement = verdict(row, parsed, execution['returncode'])
+            write_json(directory / 'test-status.json', parsed)
+            result.update(judgement, parsed_test_count=len(parsed),
+                          status='completed' if judgement['resolved'] is not None else 'Review')
+        else:
+            report = upstream_verdict(cfg, row, execution, directory / 'test_output.txt', mode)
+            write_json(directory / 'upstream-report.json', report)
+            result.update(status='completed', resolved=bool(report['resolved']),
+                          reason='upstream_grading', returncode=execution['returncode'])
     except Exception as exc:
-        result.update(reason='infrastructure_or_unqualified_evaluation', error=repr(exc)[:3000])
+        result.update(reason='infrastructure_or_unqualified_evaluation' if review else 'execution_error',
+                      error=repr(exc)[:3000])
     finally:
         if container is not None:
             try:
                 factory.close(container)
             except Exception as exc:
-                result.update(cleanup_error=repr(exc), status='Review', resolved=None)
+                result.update(cleanup_error=repr(exc), status='Review' if review else 'error', resolved=None)
         result.update(finished_at=now(), elapsed_seconds=time.monotonic() - started)
         write_json(report_path, result)
     return result
@@ -210,6 +242,8 @@ def evaluate(cfg, run, eval_id, gold=False, incremental=False):
     request = read_json(run / 'harness/gold-plan.json')
     if request['selection_sha256'] != cfg['selection_sha256'] or eval_id != request['eval_id']:
         raise ValueError('Gold request differs from the frozen task selection')
+    if request.get('review_enabled', True) != review_enabled(cfg):
+        raise ValueError('Gold review mode differs from the frozen request')
     runtime = read_json(check_reference(cfg['execution_context']['runtime']))
     for ref in runtime['files']:
         check_reference(ref)
@@ -217,6 +251,8 @@ def evaluate(cfg, run, eval_id, gold=False, incremental=False):
     output.mkdir(parents=True, exist_ok=True)
     identity = {'policy': POLICY, 'selection_sha256': cfg['selection_sha256'],
                 'execution_context': cfg['execution_context'], 'mode': 'gold'}
+    if not review_enabled(cfg):
+        identity['review_enabled'] = False
     receipt = output / 'identity.json'
     if receipt.exists() and read_json(receipt) != identity:
         raise ValueError('Evaluation identity changed')
@@ -229,10 +265,11 @@ def evaluate(cfg, run, eval_id, gold=False, incremental=False):
 
     def publish(stage):
         counts = Counter('resolved' if x['resolved'] is True else 'unresolved'
-                         if x['resolved'] is False else 'Review' for x in outcomes)
+                         if x['resolved'] is False else x['status'] for x in outcomes)
         value = {'run_id': run.name, 'eval_id': eval_id, 'stage': stage, 'policy': POLICY,
                  'task_count': len(tasks), 'gold_finished': len(outcomes), 'gold_counts': dict(counts),
                  'baseline_finished': len(baselines), 'updated_at': now(), 'output': str(output)}
+        value['review_enabled'] = review_enabled(cfg)
         write_json(status_path, value)
         write_json(run / 'status.json', value)
         return value
@@ -267,6 +304,7 @@ def evaluate(cfg, run, eval_id, gold=False, incremental=False):
         from catalog.hero import file_reference
         write_json(output / 'evaluation-receipt.json', {
             'schema_version': 1, 'run_id': run.name, 'eval_id': eval_id, 'policy': POLICY,
+            'review_enabled': review_enabled(cfg),
             'selection_sha256': cfg['selection_sha256'], 'finished_at': now(),
             'reports': [file_reference(output / 'subjects' / mode / row['instance_id'] / 'report.json')
                         for mode, results in [('gold', outcomes), ('baseline', baselines)] for row in results]})

@@ -310,6 +310,7 @@ class Hidden(Strict):
 class Benchmark(Strict):
     backend: Literal["swebench", "hero640", "skillsbench", "webarena_verified", "swebench_pro_v2", "terminalbench_2_1"] = "swebench"
     snapshot_ref: str | None = None
+    hero_review_enabled: bool = True
     partition: Literal["train", "val", "test", "excluded"] | None
 
 
@@ -778,6 +779,8 @@ def resolve_values(raw, path, *, overrides=(), run_policy=False, source_sha256=N
                     prune_implicit_nulls(value[key], source[key])
         prune_implicit_nulls(cfg.get('parallel', {}), raw.get('parallel', {}))
     # New serving modes must not change hashes of existing YAML configurations.
+    if 'hero_review_enabled' not in raw['benchmark']:
+        cfg['benchmark'].pop('hero_review_enabled', None)
     for field in ("trajectory_sharding", "replica_base_urls", "max_cpu_workers_per_gpu", "startup_mode"):
         if field not in raw["serving"]:
             cfg["serving"].pop(field, None)

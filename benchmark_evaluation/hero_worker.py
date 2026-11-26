@@ -37,6 +37,15 @@ def invoke(payload):
                                             row['base_commit'], row['test_patch'])
             return {'script': '#!/bin/bash\nset -xo pipefail\n' + '\n'.join(commands) + '\n'}
         from swegym.harness.log_parsers import MAP_REPO_TO_PARSER
+        if payload['action'] == 'grade':
+            from swegym.harness.grading import get_eval_report
+            spec = SimpleNamespace(instance_id=row['instance_id'],
+                                   FAIL_TO_PASS=as_list(row['FAIL_TO_PASS']),
+                                   PASS_TO_PASS=as_list(row['PASS_TO_PASS']))
+            reports = get_eval_report(test_spec=spec,
+                prediction={'instance_id': row['instance_id'], 'model_patch': payload['patch']},
+                log_path=payload['log_path'], include_tests_status=True)
+            return reports[row['instance_id']]
         status = MAP_REPO_TO_PARSER[row['repo'].lower()](payload['log'])
         return {'status': status}
     if row['source_dataset'] != 'multi_swe':

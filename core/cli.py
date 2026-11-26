@@ -25,6 +25,8 @@ def main(argv=None):
     q.add_argument('--source', type=Path, required=True)
     q.add_argument('--revision', required=True)
     q.add_argument('--runtime-root', type=Path, required=True)
+    q = hero_sub.add_parser('images-recover', help='Clean images orphaned by a stopped HERO run post-load failure')
+    q.add_argument('run_id')
     from steering.cli import register as register_steering
     register_steering(sub)
     from RL.cli import register as register_lora
@@ -1373,7 +1375,11 @@ def main(argv=None):
         if a.set or a.analysis_run_id:
             parser.error('HERO publication uses the root configuration')
         from catalog.hero import prepare_runtime, import_tasks
-        result = (prepare_runtime(cfg, a.gym_archive, a.multi_archive, a.dependencies)
+        if a.hero_command == 'images-recover':
+            from runtime.images.nas import recover_failed_loads
+            result = recover_failed_loads(cfg['project_root'], a.run_id)
+        else:
+            result = (prepare_runtime(cfg, a.gym_archive, a.multi_archive, a.dependencies)
                   if a.hero_command == 'runtime-prepare' else
                   import_tasks(cfg, a.source, a.revision, a.runtime_root))
         print(json.dumps(result, ensure_ascii=False, indent=2))

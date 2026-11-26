@@ -25,6 +25,13 @@ the import receipt, and `agent.backend: minisweagent`. Container working directo
 and conda activation follow each task's published metadata. Published images use
 the caller's configured Docker daemon. They stream through existing load slots,
 disk reservations, leases and cleanup without intermediate image archives.
+Image loading accepts Docker's successful exit directly; it performs no
+post-load identity/existence check. The ready manifest digest is used for
+container creation, rather than substituting its config digest.
+For a stopped historical run affected by the removed post-load check,
+`dycon hero images-recover RUN` enrolls only images identified by that execution's
+actual Docker load receipts and cleans them through the existing image lease
+manager. Container cleanup must already be complete. It never prunes the daemon.
 External store roots are explicitly registered in the frozen execution context;
 manifest and blob containment rules still apply. Provider-verified images use
 descriptor byte counts without reading all layers for hashes. Imported evaluation
@@ -51,13 +58,25 @@ cleanup. Multi-SWE's `/home/test-run.sh` applies its own test patch once; the ex
 runner is saved and scripts that may reset/checkout the submitted patch require
 review rather than silently discarding it.
 
-Expected tests must be observed in parser output. Missing/unparseable tests,
+With the default `benchmark.hero_review_enabled: true`, expected tests must be observed in parser output. Missing/unparseable tests,
 timeouts, killed commands, patch failures and infrastructure errors keep
 `resolved: null` (`Review`). An observed expected failure is unresolved. A zero
 exit code alone never establishes resolution. Each source route also receives a
 fresh no-fix negative control. `controls.json` reports whether each control is
 negative before the fix and positive with gold; this is distinct from individual
 gold outcomes and does not assert benchmark-wide qualification.
+
+Set `benchmark.hero_review_enabled: false` in root config before creating a new
+run to disable additional evidence review. This setting is frozen in the run,
+gold request, evaluation identity and reports. In this mode the raw upstream
+evaluation scripts run without the added script guards. SWE-Gym uses its pinned
+`get_eval_report`; Multi-SWE uses HERO's unchanged `prebuilt_report_from_log`
+functions from revision `9558bbe458e30fdb879ec92ba7ada04d1c75f212` (vendored in
+`benchmark_evaluation/hero_upstream.py`). Verdicts are accepted directly without
+the extra expected-test completeness checks. Actual exceptions, timeouts, killed
+executions and cleanup errors are `error` with `resolved: null`; they are never
+converted to unresolved or success. A normal nonzero test exit is passed to the
+upstream scorer. This mode produces no `Review` statuses.
 
 Execution uses the existing supervisor, cancellation, process identity and cleanup
 receipts. `harness/gold-plan.json` freezes the evaluation request. Progress is

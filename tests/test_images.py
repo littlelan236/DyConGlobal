@@ -114,3 +114,35 @@ def test_crashed_reservation_recovered(cfg):
     with manager._reservation(1):
         assert "dead" not in read_json(manager.state / "journal.json")["reservations"]
     assert read_json(manager.state / "journal.json")["reservations"] == {}
+
+
+def test_successful_load_does_not_check_expected_image_id(cfg, monkeypatch):
+    import io
+    manager = ImageLeaseManager(cfg, Client(cfg['project_root']))
+    image = store(1)
+    image.write_archive = lambda stream: None
+    class Process:
+        stdin = io.BytesIO()
+        def wait(self):
+            return 0
+        def kill(self):
+            pass
+    monkeypatch.setattr('subprocess.Popen', lambda *a, **kw: Process())
+    monkeypatch.setattr(manager, '_exists', lambda image_id: pytest.fail('Post-load identity check removed'))
+    manager._load(image)
+
+
+def test_failed_docker_load_still_reports_command_error(cfg, monkeypatch):
+    import io
+    manager = ImageLeaseManager(cfg, Client(cfg['project_root']))
+    image = store(1)
+    image.write_archive = lambda stream: None
+    class Process:
+        stdin = io.BytesIO()
+        def wait(self):
+            return 1
+        def kill(self):
+            pass
+    monkeypatch.setattr('subprocess.Popen', lambda *a, **kw: Process())
+    with pytest.raises(RuntimeError, match='docker load failed'):
+        manager._load(image)
