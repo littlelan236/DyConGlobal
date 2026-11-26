@@ -106,7 +106,7 @@ class ManagedContainer:
         if not isinstance(supplied, dict):
             supplied = dict(entry.split("=", 1) for entry in supplied)
         kwargs["environment"] = {**supplied, **env}
-        kwargs.setdefault("workdir", self.factory.cfg["environment"]["cwd"])
+        kwargs.setdefault("workdir", self.policy.environment["cwd"])
         return self.raw.exec_run(cmd, **kwargs)
 
     def remove(self, **kwargs):
@@ -130,7 +130,11 @@ class ContainerFactory:
 
             assert_data_root(cfg, self.client.info())
         try:
-            self.policy = EnvironmentPolicy(cfg)
+            if cfg.get('benchmark', {}).get('backend') == 'hero640':
+                from runtime.containers.policy import PrebuiltEnvironmentPolicy
+                self.policy = PrebuiltEnvironmentPolicy(cfg, {'cwd': '/tmp', 'activation': 'none'})
+            else:
+                self.policy = EnvironmentPolicy(cfg)
         except ValueError as exc:
             run_id = cfg.get('run_id') or cfg.get('evaluation_run_id')
             if not run_id:
@@ -155,6 +159,13 @@ class ContainerFactory:
         return self._image_manager
 
     def policy_for(self, instance: dict) -> EnvironmentPolicy:
+        if instance.get("hero_runtime"):
+            from runtime.containers.policy import PrebuiltEnvironmentPolicy
+            iid = instance["instance_id"]
+            with self._lock:
+                if iid not in self._task_policies:
+                    self._task_policies[iid] = PrebuiltEnvironmentPolicy(self.cfg, instance["hero_runtime"])
+                return self._task_policies[iid]
         from runtime.containers.repairs import environment_overrides
 
         overrides = environment_overrides(self.cfg, instance)
@@ -243,6 +254,7 @@ class ContainerFactory:
             "environment": policy.variables(),
             "volumes": volumes,
             "command": ["sleep", str(self.cfg["timeouts"]["container_lifetime_seconds"])],
+            **({"entrypoint": []} if instance.get("hero_runtime") else {}),
             "policy_hash": policy.identity(instance["repo"])["policy_hash"],
         }
 
@@ -264,7 +276,7 @@ class ContainerFactory:
         from runtime.images.nas import NasImageStore
 
         store = NasImageStore(self.cfg, instance["nas_image"])
-        lease = self.image_manager.lease(store)
+        lease = self.image_manager.lease(store) if store.deep else self.image_manager.lease(store, deep=False)
         lease.__enter__()
         try:
             # Docker rootless may reset the API connection while concurrently
@@ -309,6 +321,7 @@ class ContainerFactory:
             environment=spec["environment"],
             volumes=spec["volumes"],
             command=spec["command"],
+            **({"entrypoint": spec["entrypoint"]} if instance.get("hero_runtime") else {}),
             detach=True,
             name="dycon-" + context.role + "-" + uuid.uuid4().hex[:16],
             labels={
@@ -340,9 +353,11 @@ class ContainerFactory:
                 str(seconds),
                 "bash",
                 "-lc",
-                "source /opt/miniconda3/bin/activate && conda activate testbed && " + command,
+                (container.policy.activation + " && " if container.instance.get("hero_runtime")
+                 and container.policy.activation else "" if container.instance.get("hero_runtime") else
+                 "source /opt/miniconda3/bin/activate && conda activate testbed && ") + command,
             ],
-            workdir=cwd or self.cfg["environment"]["cwd"],
+            workdir=cwd or container.policy.environment["cwd"],
         )
         code = result.exit_code
         return {
@@ -352,6 +367,15 @@ class ContainerFactory:
         }
 
     def probe(self, container: ManagedContainer, filename: str) -> dict:
+        if container.instance.get("hero_runtime"):
+            out = self.execute(container, "pwd; git --version", 15)
+            if out["returncode"]:
+                raise EnvironmentSetupFailed("Prebuilt image shell/git probe failed: " + out["output"][-1000:])
+            data = {"kind": "prebuilt", "shell_probe": out["output"], "packages": [],
+                    "constraints": [], "packages_hash": hash_json([]),
+                    "policy_hash": container.spec["policy_hash"]}
+            write_json(container.context.output_dir / filename, data)
+            return data
         out = self.execute(container, probe_command(), self.cfg["timeouts"]["bootstrap_seconds"])
         if out["returncode"] != 0:
             reason = None

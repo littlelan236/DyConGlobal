@@ -24,6 +24,7 @@ def benchmark_family(name):
 
 
 CAPABILITIES = {
+    ("hero640", "minisweagent"): {"subject": "patch", "action_analysis": False},
     ("swebench", "minisweagent"): {"subject": "patch", "action_analysis": True},
     ("swebench", "openhands"): {"subject": "patch", "action_analysis": False},
     ("skillsbench", "openhands"): {"subject": "workspace", "action_analysis": False},
@@ -59,6 +60,9 @@ def execution_binding(cfg, tasks=None):
 def execution_context(cfg, tasks):
     capabilities(cfg)
     benchmark, agent = identity(cfg)
+    if benchmark == "hero640":
+        from catalog.hero import execution_context as hero_context
+        return hero_context(cfg, tasks)
     if benchmark == "swebench" and agent == "openhands":
         from runtime.agents.swebench_openhands import execution_context as swe_context
         return swe_context(cfg, tasks)

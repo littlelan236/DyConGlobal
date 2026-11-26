@@ -10,6 +10,8 @@ paths:
   - /data3/wangtianyi/DyConGlobal
   - /data3/wangtianyi/DyConGlobal
 benchmark:
+  backend: hero640
+  snapshot_ref: catalog/hero/hero640-ready-20261126/snapshot.json
   partition: null
 model:
   path: /VM/wangtianyi/DyConGlobal/models/Qwen3.5-9B
@@ -51,6 +53,7 @@ generation:
   preserve_thinking: true
   thinking_token_budget: null
 agent:
+  backend: minisweagent
   loop_repeat_limit: 8
   loop_max_period: 7
   step_limit: 250
@@ -368,7 +371,7 @@ environment:
   docker_host: unix:///run/user/1018/docker.sock
   docker_executable: /usr/bin/docker
   docker_data_root: /data1/wangtianyi/docker
-  wheelhouse: /home/wangtianyi/DyConGlobal/runtime/wheelhouse/unified-wheels-repaired-20261029-v4
+  wheelhouse: null
   cwd: /testbed
   user: root
   platform: linux/amd64
@@ -380,10 +383,10 @@ environment:
   requirements_cache: runtime/cache/requirements
 images:
   load_workers: 8
-  reserve_bytes: 8589934592
-  expansion_factor: 1.0
+  reserve_bytes: 21474836480
+  expansion_factor: 3.0
   minimum_load_bytes: 0
-  max_reserved_bytes: 34359738368
+  max_reserved_bytes: 68719476736
   load_seconds: 1800
   admission_seconds: 1800
   cleanup: true
@@ -401,7 +404,7 @@ execution:
     - reasoning_loop
     seed_policy: repetition_round_offset_v1
   rollout_workers: 20
-  harness_workers: 8
+  harness_workers: 4
   infrastructure_retry_limit: 3
   pipeline_wall_seconds: 0
 timeouts:
@@ -410,7 +413,7 @@ timeouts:
   bootstrap_seconds: 600
   tool_command_seconds: 120
   model_seconds: 28800
-  evaluation_seconds: 300
+  evaluation_seconds: 1800
   metadata_request_seconds: 30
 enrichment:
   anchors:
@@ -542,7 +545,7 @@ steering:
   enabled: false
   payload: null
 capture:
-  enabled: true
+  enabled: false
   backend: easysteer
   mode: online
   graph_mode: FULL
@@ -612,7 +615,7 @@ capture:
   finalize_request_seconds: 7200
   admission_seconds: 21600
   logprobs:
-    enabled: true
+    enabled: false
     probability_semantics: raw_t1_sampled_token_v1
     temperature: 1.0
     queue_size: 64

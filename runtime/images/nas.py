@@ -26,17 +26,35 @@ class NasImageStore:
         nas = Path(cfg["paths"]["nas_root"]).resolve()
         if not any(p != Path("/") and os.path.ismount(p) for p in [nas, *nas.parents]):
             raise ValueError("Configured NAS namespace is not on a mounted filesystem")
-        self.root = (nas / reference["store"]).resolve()
+        external = reference.get("external_store")
+        if external:
+            stores = cfg.get("execution_context", {}).get("image_stores", {})
+            registered = stores.get(external)
+            if not registered or registered.get("verification") != "published_sizes":
+                raise ValueError("External image store is not registered in the frozen execution context")
+            self.root = Path(registered["root"]).resolve()
+            if self.root == Path("/") or not self.root.is_dir():
+                raise ValueError("Invalid external image store root")
+        else:
+            self.root = (nas / reference["store"]).resolve()
         path = (self.root / reference["manifest"]).resolve()
-        if not self.root.is_relative_to(nas) or not path.is_relative_to(self.root):
+        if (not external and not self.root.is_relative_to(nas)) or not path.is_relative_to(self.root):
             raise ValueError("NAS image path escapes configured namespace")
         if sha256(path) != reference["manifest_sha256"]:
             raise ValueError("NAS manifest checksum mismatch")
         self.record = read_json(path)
-        self.image_id = self.record["manifest_digest"]
-        self.blob(self.image_id)
-        if reference.get("image_id", self.image_id) != self.image_id:
+        self.manifest_digest = self.record["manifest_digest"]
+        self.image_id = self.manifest_digest
+        self.blob(self.manifest_digest)
+        if reference.get("image_id", self.manifest_digest) != self.manifest_digest:
             raise ValueError("NAS image digest mismatch")
+        self.deep = not bool(external)
+        if external:
+            if not self.record.get("deep_verified"):
+                raise ValueError("External store requires a provider-verified published image")
+            self.image_id = self.record["config"]["digest"]
+            if reference.get("config_digest") != self.image_id:
+                raise ValueError("External image config digest mismatch")
 
     def identity(self):
         return {
@@ -58,9 +76,9 @@ class NasImageStore:
     def verify(self, deep=False):
         from runtime.images.oci import descriptor_graph
 
-        manifest = read_json(self.blob(self.image_id))
+        manifest = read_json(self.blob(self.manifest_digest))
         root = {
-            "digest": self.image_id,
+            "digest": self.manifest_digest,
             "size": self.record["manifest_size"],
             "mediaType": manifest["mediaType"],
         }
@@ -68,10 +86,10 @@ class NasImageStore:
 
     def write_archive(self, stream, *, deep=True):
         descriptors = self.verify(deep=deep)
-        manifest = read_json(self.blob(self.image_id))
+        manifest = read_json(self.blob(self.manifest_digest))
         descriptor = {
             "mediaType": manifest["mediaType"],
-            "digest": self.image_id,
+            "digest": self.manifest_digest,
             "size": self.record["manifest_size"],
         }
         entries = {

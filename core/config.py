@@ -308,7 +308,7 @@ class Hidden(Strict):
 
 
 class Benchmark(Strict):
-    backend: Literal["swebench", "skillsbench", "webarena_verified", "swebench_pro_v2", "terminalbench_2_1"] = "swebench"
+    backend: Literal["swebench", "hero640", "skillsbench", "webarena_verified", "swebench_pro_v2", "terminalbench_2_1"] = "swebench"
     snapshot_ref: str | None = None
     partition: Literal["train", "val", "test", "excluded"] | None
 

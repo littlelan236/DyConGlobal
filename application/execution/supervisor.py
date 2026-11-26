@@ -325,6 +325,14 @@ def supervise(root, run_id, attempt_id):
             command.append('--check-only')
         for task_id in options['task_ids']:
             command.extend(('--task-id', task_id))
+        if loaded['plan']['operation'] == 'harness':
+            if options['check_only'] or options['task_ids']:
+                raise ValueError('Harness supervisor uses its frozen selection without rollout options')
+            request = read_json(run / 'harness/gold-plan.json')
+            if cfg.get('benchmark', {}).get('backend') != 'hero640' or request['mode'] != 'gold':
+                raise ValueError('Supervised task gold requires a prepared HERO harness run')
+            command = [sys.executable, '-m', 'core.cli', '--config', str(Path(root) / 'config.yaml'),
+                       'harness', 'run', run_id, request['eval_id'], '--gold']
         token = uuid4().hex
         write_json(attempt / 'control.json', {'token': token})
         (attempt / 'control.json').chmod(0o600)

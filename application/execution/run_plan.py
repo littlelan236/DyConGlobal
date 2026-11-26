@@ -28,7 +28,7 @@ def _selection_from_tasks(catalog: Catalog, task_ids=(), partition=None, cfg=Non
     from core.backends import identity
     benchmark = identity(cfg or {})[0]
     revision = None
-    if benchmark in {"skillsbench", "webarena_verified", "swebench_pro_v2", "terminalbench_2_1"}:
+    if benchmark in {"hero640", "skillsbench", "webarena_verified", "swebench_pro_v2", "terminalbench_2_1"}:
         ref = (cfg or {}).get("benchmark", {}).get("snapshot_ref")
         if not ref:
             raise ValueError(f"{benchmark} requires benchmark.snapshot_ref")

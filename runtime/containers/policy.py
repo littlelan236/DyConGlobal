@@ -112,6 +112,39 @@ class EnvironmentPolicy:
         return instrument(wrapped)[0]
 
 
+class PrebuiltEnvironmentPolicy(EnvironmentPolicy):
+    """Use the published task environment without Python/wheelhouse assumptions."""
+
+    def __init__(self, cfg, runtime):
+        from pathlib import PurePosixPath
+        cwd = PurePosixPath(runtime["cwd"])
+        if not cwd.is_absolute() or str(cwd) == "/" or ".." in cwd.parts:
+            raise ValueError("Invalid prebuilt repository directory")
+        self.cfg = cfg
+        self.environment = {**cfg["environment"], "cwd": str(cwd), "wheelhouse": None,
+                            "constraints": [], "repo_pins": {}}
+        self.wheel_hashes = {}
+        kind = runtime["activation"]
+        if kind not in {"none", "conda_testbed"}:
+            raise ValueError("Unknown prebuilt activation policy")
+        self.activation = ("source /opt/miniconda3/bin/activate && conda activate testbed"
+                           if kind == "conda_testbed" else "")
+
+    def variables(self):
+        return {**self.environment["variables"], "PAGER": "cat", "MANPAGER": "cat",
+                "LANG": self.environment["locale"], "LC_ALL": self.environment["locale"]}
+
+    def bootstrap(self, repo):
+        return "set -e\ntest -d .git\ngit config --global --add safe.directory " + shlex.quote(
+            self.environment["cwd"]) + "\necho DYCON_BOOTSTRAP_OK\n"
+
+    def identity(self, repo):
+        value = super().identity(repo)
+        value.pop('policy_hash')
+        value['activation'] = self.activation
+        return {**value, 'policy_hash': hash_json(value)}
+
+
 PROBE_CODE = """import json,sys,subprocess,importlib,os,re
 try:
     from packaging.requirements import Requirement

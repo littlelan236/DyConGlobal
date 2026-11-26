@@ -15,6 +15,16 @@ def main(argv=None):
     parser.add_argument("--set", action="append", default=[])
     parser.add_argument("--run-id", dest="analysis_run_id", help="Bind an analysis command to a frozen run")
     sub = parser.add_subparsers(dest="command", required=True)
+    hero = sub.add_parser('hero', help='Published HERO native SWE benchmark integration')
+    hero_sub = hero.add_subparsers(dest='hero_command', required=True)
+    q = hero_sub.add_parser('runtime-prepare')
+    q.add_argument('--gym-archive', type=Path, required=True)
+    q.add_argument('--multi-archive', type=Path, required=True)
+    q.add_argument('--dependencies', type=Path, required=True)
+    q = hero_sub.add_parser('import')
+    q.add_argument('--source', type=Path, required=True)
+    q.add_argument('--revision', required=True)
+    q.add_argument('--runtime-root', type=Path, required=True)
     from steering.cli import register as register_steering
     register_steering(sub)
     from RL.cli import register as register_lora
@@ -340,6 +350,7 @@ def main(argv=None):
     harness_sub = harness.add_subparsers(dest="harness_command", required=True)
     q = harness_sub.add_parser("prepare")
     q.add_argument("run_id")
+    q.add_argument('--gold', action='store_true', help='Prepare task-based HERO gold replay without rollouts')
     q.add_argument("--rollout-id", action="append", default=[])
     q.add_argument("--source-run")
     q.add_argument("--incremental", action="store_true", help="Add newly submitted trajectories while preserving prior harness results")
@@ -1340,17 +1351,31 @@ def main(argv=None):
         from application.execution.status import run_status
 
         if a.harness_command == "prepare":
-            result = prepare(cfg["project_root"], a.run_id, a.rollout_id, a.source_run, a.incremental)
+            result = prepare(cfg["project_root"], a.run_id, a.rollout_id, a.source_run, a.incremental, gold=a.gold)
         elif a.harness_command == "run":
             result = run(cfg["project_root"], a.run_id, a.eval_id, a.gold, a.incremental)
         else:
-            result = run_status(cfg["project_root"], a.run_id)
+            if cfg.get('benchmark', {}).get('backend') == 'hero640':
+                from core.io import run_path
+                path = run_path(cfg, a.run_id) / 'harness/status.json'
+                result = read_json(path) if path.exists() else {'run_id': a.run_id, 'stage': 'not_started'}
+            else:
+                result = run_status(cfg["project_root"], a.run_id)
         publish_artifacts()
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if a.command == "report":
         from application.execution.report import report
         result = report(cfg["project_root"], a.run_id)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if a.command == 'hero':
+        if a.set or a.analysis_run_id:
+            parser.error('HERO publication uses the root configuration')
+        from catalog.hero import prepare_runtime, import_tasks
+        result = (prepare_runtime(cfg, a.gym_archive, a.multi_archive, a.dependencies)
+                  if a.hero_command == 'runtime-prepare' else
+                  import_tasks(cfg, a.source, a.revision, a.runtime_root))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if a.command == "swebench":

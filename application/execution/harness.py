@@ -11,8 +11,13 @@ from core.io import hash_json, identifier, read_json, write_json
 from .run_plan import load_plan
 
 
-def prepare(root, run_id, rollout_ids=(), source_run=None, incremental=False):
+def prepare(root, run_id, rollout_ids=(), source_run=None, incremental=False, gold=False):
     loaded = load_plan(root, run_id)
+    if gold:
+        if rollout_ids or source_run or incremental:
+            raise ValueError('Task gold preparation cannot select rollout subjects')
+        from benchmark_evaluation.hero import prepare as prepare_gold
+        return prepare_gold(loaded)
     if loaded['config'].get('benchmark', {}).get('backend') == 'webarena_verified':
         from application.execution.webarena_harness import prepare as prepare_webarena
         return prepare_webarena(root, run_id, rollout_ids, source_run, incremental)
@@ -126,6 +131,9 @@ def prepare(root, run_id, rollout_ids=(), source_run=None, incremental=False):
 
 def run(root, run_id, eval_id, gold=False, incremental=False):
     loaded = load_plan(root, run_id)
+    if loaded['config'].get('benchmark', {}).get('backend') == 'hero640':
+        from benchmark_evaluation.hero import evaluate
+        return evaluate(loaded['config'], loaded['run'], identifier(eval_id), gold, incremental)
     if loaded['config'].get('benchmark', {}).get('backend') == 'webarena_verified':
         from application.execution.webarena_harness import run as run_webarena
         return run_webarena(root, run_id, eval_id, gold, incremental)
