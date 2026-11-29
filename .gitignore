@@ -281,3 +281,6 @@ events.out.tfevents.*
 # Published HERO dataset metadata and isolated upstream evaluator sources
 /catalog/hero/
 /runtime/harnesses/
+
+# Generated SWE-bench verifier resources; repair policy source stays tracked
+/runtime/resources/swebench-verifier-assets-*/
