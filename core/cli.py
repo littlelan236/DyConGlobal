@@ -502,7 +502,11 @@ def main(argv=None):
     p.add_argument("--parent-attempt-id")
     p.add_argument("--parent-receipt-sha256")
     for cmd in ["tasks-import", "rollouts-import", "evaluations-import"]:
-        sub.add_parser(cmd).add_argument("list")
+        task_parser = sub.add_parser(cmd)
+        task_parser.add_argument("list")
+        if cmd == "tasks-import":
+            task_parser.add_argument("--refresh-environment", action="store_true",
+                                     help="Update only image/runtime metadata for matching registered tasks")
     sub.add_parser("model-register").add_argument("checkpoint")
     wav_images = sub.add_parser("webarena-images", help="Freeze selected Verified tasks and cache shared site images in NAS")
     wav_images.add_argument("action", choices=["plan", "prepare", "build-wikipedia", "status", "verify"])
@@ -1574,7 +1578,9 @@ def main(argv=None):
             parent_experiment_id=a.parent_attempt_id, parent_receipt_sha256=a.parent_receipt_sha256,
             task_partitions=a.task_partitions)
     elif a.command == "tasks-import":
-        result = catalog.register_tasks(read_json(a.list))
+        rows = read_json(a.list)
+        result = (catalog.refresh_task_environments(rows) if a.refresh_environment
+                  else catalog.register_tasks(rows))
     elif a.command == "rollouts-import":
         from rollout.artifacts import import_list
 
