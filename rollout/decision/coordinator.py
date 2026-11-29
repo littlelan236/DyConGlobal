@@ -53,6 +53,20 @@ class BranchCandidate:
     cost: float = 0.0
 
 
+def _candidate_error_detail(error):
+    if error is None:
+        return None
+    detail = {"type": type(error).__name__, "message": str(error)[:512]}
+    response = getattr(error, "response", None)
+    if response is not None:
+        detail["http_status"] = getattr(response, "status_code", None)
+        try:
+            detail["http_body"] = response.text[:512]
+        except Exception:
+            pass
+    return detail
+
+
 class ServingParallelClient:
     def __init__(self, cfg):
         self.base = cfg["serving"]["base_url"].removesuffix("/v1").rstrip("/")
@@ -245,6 +259,7 @@ class DecisionCoordinator:
                        "score_queue_ms": score.get("queue_ms"),
                        "status": "ineligible", "reason": score.get("reason", score.get("status", "missing")),
                        "response": candidate.response.model_dump(mode="json") if candidate.response else None,
+                       "error_detail": _candidate_error_detail(candidate.error),
                        "cost": candidate.cost}
                 if type(row["score"]) not in (int, float) or not math.isfinite(row["score"]):
                     row["score"] = None

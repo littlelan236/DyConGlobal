@@ -23,7 +23,7 @@ def _apply_open_file_limit(cfg):
     """Raise the supervisor soft FD limit and report effective bounds."""
     import resource
 
-    configured = int(cfg.get('execution', {}).get('supervisor_max_open_files', 1024))
+    configured = int(cfg.get('execution', {}).get('supervisor_max_open_files', 262144))
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if configured > hard:
         raise RuntimeError(

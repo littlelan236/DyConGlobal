@@ -89,10 +89,12 @@ class DyConCapturePlugin:
         self.cancel_token = os.environ.get("DYCON_CANCEL_TOKEN", "")
         self.owner_run = os.environ.get("DYCON_CANCEL_OWNER_RUN")
         self.owner_attempt = os.environ.get("DYCON_EXECUTION_ATTEMPT")
-        from runtime.serving.execution import ExecutionLane
+        from runtime.serving.execution import ExecutionLane, branch_admission_queue_capacity
 
         capacity = max(128, self.parallel_options.get("max_inflight_branches", 16) * 4)
-        self.wait_lane = ExecutionLane("dycon-admission", 16, capacity)
+        wait_capacity = (branch_admission_queue_capacity(self.parallel_options)
+                         if self.parallel_options.get("dynamic_branch_admission") else capacity)
+        self.wait_lane = ExecutionLane("dycon-admission", 16, wait_capacity)
         self.receipt_workers = int(os.environ.get("DYCON_CAPTURE_RECEIPT_WORKERS", "4"))
         if not 1 <= self.receipt_workers <= 128:
             raise ValueError("Capture receipt workers must be in [1, 128]")
