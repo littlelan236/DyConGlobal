@@ -120,6 +120,20 @@ def supersede_incomplete_attempt(run, sample_key, authorization, out, context):
     return True
 
 
+def _eligible_failed_retry(outcome, exit_statuses, accepted_capture_partial=False):
+    status = outcome.get('exit_status')
+    disposition = outcome.get('disposition')
+    partial = (accepted_capture_partial and disposition == 'accepted'
+               and outcome.get('capture_status') == 'partial')
+    context_error = (disposition == 'accepted' and status == 'ContextWindowExceededError'
+                     and status in exit_statuses)
+    cancelled = (status == 'Cancelled' and disposition == 'interrupted'
+                 and 'Cancelled' in exit_statuses)
+    setup_failure = (status == 'EnvironmentSetupFailed' and disposition == 'infrastructure_retry'
+                     and status in exit_statuses)
+    return disposition in {'failed', 'blocked'} or partial or context_error or cancelled or setup_failure
+
+
 def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=(), sample_keys=(), expected_attempts=None, reason, accepted_capture_partial=False):
     root = Path(root).resolve()
     run_id, request_id = identifier(run_id), identifier(request_id)
@@ -134,17 +148,7 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
                 and outcome.get('capture_status') == 'partial')
 
     def eligible(outcome):
-        # Context-window errors are settled agent outcomes, but an explicit
-        # operator request may rerun them after increasing the context limit.
-        context_error = (outcome.get('disposition') == 'accepted'
-                         and outcome.get('exit_status') == 'ContextWindowExceededError'
-                         and 'ContextWindowExceededError' in exit_statuses)
-        # An operator-cancelled rollout is an interrupted sample and may be
-        # explicitly retried after the execution has been cleaned up.
-        cancelled = (outcome.get('exit_status') == 'Cancelled'
-                     and outcome.get('disposition') == 'interrupted'
-                     and 'Cancelled' in exit_statuses)
-        return outcome.get('disposition') in {'failed', 'blocked'} or partial(outcome) or context_error or cancelled
+        return _eligible_failed_retry(outcome, exit_statuses, accepted_capture_partial)
 
     expected_attempts = dict(expected_attempts or {})
     if not set(expected_attempts).issubset(set(sample_keys)):

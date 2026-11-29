@@ -24,6 +24,16 @@ def request(cfg, run, **overrides):
     return request_failed_retry(cfg['project_root'], run.name, **args)
 
 
+def test_explicit_retry_accepts_environment_setup_failure():
+    from application.execution.failed_retry import _eligible_failed_retry
+
+    outcome = {'exit_status': 'EnvironmentSetupFailed', 'disposition': 'infrastructure_retry'}
+    assert _eligible_failed_retry(outcome, {'EnvironmentSetupFailed'})
+    assert not _eligible_failed_retry(outcome, {'ValueError'})
+    unrelated = {'exit_status': 'VerifierError', 'disposition': 'infrastructure_retry'}
+    assert not _eligible_failed_retry(unrelated, {'VerifierError'})
+
+
 def test_control_revision_preserves_other_settings_and_archives_old_snapshot(cfg):
     cfg = configure(cfg)
     run, _ = prepare(cfg)
