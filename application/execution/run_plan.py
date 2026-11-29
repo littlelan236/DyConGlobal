@@ -136,6 +136,7 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
             if dotted not in allowed:
                 raise ValueError("Unsupported frozen-clone override: " + dotted)
             section, field = dotted.split(".", 1)
+            cfg.setdefault(section, {})
             parsed = yaml.safe_load(value)
             changes.append({"path": dotted, "before": cfg[section].get(field), "after": parsed})
             cfg[section][field] = parsed
@@ -280,7 +281,7 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
 
         for key in keys[:-1]:
 
-            target = target[key]
+            target = target.setdefault(key, {})
 
         target[keys[-1]] = yaml.safe_load(raw_value)
 
