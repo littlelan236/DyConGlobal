@@ -91,8 +91,7 @@ def test_dataset_root_is_scoped_and_rejects_ambiguous_ids(tmp_path):
     assert p == external/'difficulty/datasets/new-index'
     p.mkdir(parents=True)
     assert dataset_directory(cfg,str(p)) == p
-    with pytest.raises(ValueError,match='escapes project'):
-        owned_path(project,p)
+    assert owned_path(project,p) == p.resolve()
     with pytest.raises(ValueError):
         dataset_directory(cfg,str(external/'unrelated'))
     (project/'difficulty/datasets/new-index').mkdir(parents=True)

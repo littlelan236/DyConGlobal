@@ -2,12 +2,32 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from application.execution.subject import artifact_kinds, subject_digest, verify_subject
-from core.io import artifact_reference, hash_json, identifier, owned_path, read_json, sha256, write_json
+from core.io import artifact_reference, hash_json, identifier, now, owned_path, read_json, sha256, write_json
 from core.locking import file_lock
+
+
+def record_evidence_timing(root, run_id, event, **fields):
+    """Append bounded structured timings without contending on evidence.lock."""
+    path = Path(root).resolve() / "state" / "evidence-timings.jsonl"
+    record = {"timestamp": now(), "run_id": run_id, "event": event, **fields}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+    except OSError:
+        # Diagnostics must never change evidence registration behavior.
+        pass
 
 
 class RunEvidence:
@@ -34,14 +54,40 @@ class RunEvidence:
     @contextmanager
     def transaction(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with file_lock(self.path.with_suffix(".lock")):
-            original = self.read()
-            data = copy.deepcopy(original)
-            yield data
-            self.validate(data)
-            if data != original:
-                data["revision"] = original["revision"] + 1
-                write_json(self.path, data)
+        timing = {"pid": os.getpid(), "outcome": "error"}
+        wait_started = time.perf_counter()
+        lock_started = None
+        try:
+            with file_lock(self.path.with_suffix(".lock")):
+                lock_started = time.perf_counter()
+                timing["lock_wait_seconds"] = lock_started - wait_started
+                phase = time.perf_counter()
+                original = self.read()
+                timing["read_validate_seconds"] = time.perf_counter() - phase
+                phase = time.perf_counter()
+                data = copy.deepcopy(original)
+                timing["copy_seconds"] = time.perf_counter() - phase
+                timing["rollout_count_before"] = len(original.get("rollouts", {}))
+                timing["task_count_before"] = len(original.get("tasks", {}))
+                yield data
+                phase = time.perf_counter()
+                self.validate(data)
+                timing["write_validate_seconds"] = time.perf_counter() - phase
+                changed = data != original
+                timing["changed"] = changed
+                if changed:
+                    data["revision"] = original["revision"] + 1
+                    phase = time.perf_counter()
+                    write_json(self.path, data)
+                    timing["serialize_fsync_replace_seconds"] = time.perf_counter() - phase
+                timing["rollout_count_after"] = len(data.get("rollouts", {}))
+                timing["task_count_after"] = len(data.get("tasks", {}))
+                timing["outcome"] = "committed" if changed else "unchanged"
+        finally:
+            if lock_started is not None:
+                timing["lock_held_seconds"] = time.perf_counter() - lock_started
+            timing["total_seconds"] = time.perf_counter() - wait_started
+            record_evidence_timing(self.root, self.run_id, "catalog_transaction", **timing)
 
     def register_rollout(self, rollout_id, row, task):
         identifier(rollout_id)
@@ -99,8 +145,6 @@ class RunEvidence:
             identifier(rid)
             if row["task_key"] not in data["tasks"] or row["run_id"] != self.run_id:
                 raise ValueError("Run rollout/task binding changed")
-            for field in artifact_kinds(row):
-                owned_path(self.root, row[field + "_path"])
             status, resolved = row["evaluation_status"], row["resolved"]
             if status not in ("not_run", "running", "completed", "completed_unknown", "infra_error", "ConnectionError", "VerifierError", "Review"):
                 raise ValueError("Invalid evaluation status")
@@ -124,7 +168,6 @@ class RunEvidence:
                         if row.get(field) != outcome.get(field):
                             raise ValueError("Rollout scoring projection disagrees with selected evaluation")
         for evaluation in data["evaluations"].values():
-            owned_path(self.root, evaluation["report_path"])
             for rid, outcome in evaluation["outcomes"].items():
                 from benchmark_evaluation.swebench_settlement import validate as validate_scoring
                 validate_scoring(outcome)

@@ -205,6 +205,33 @@ def test_success_cannot_be_requested_for_rerun(cfg, monkeypatch):
         request(cfg, run, exit_statuses=['Submitted'])
 
 
+def test_explicit_context_error_retry_preserves_limits_and_success(cfg, monkeypatch):
+    cfg = configure(cfg, retry=False)
+    run, _ = prepare(cfg, tasks=('a', 'b', 'c'))
+    factory, _, _, _ = fake_runtime(monkeypatch, {
+        'a': ['ContextWindowExceededError'], 'b': ['LimitsExceeded'], 'c': ['Submitted']})
+    old = run_manifest(cfg, run.name, resume=True, factory=factory)
+    context_error = next(v for v in old.values() if v['instance_id'] == 'a')
+    assert context_error['disposition'] == 'accepted'
+    old_file = (run / 'rollout/tasks/a/repetitions/rep-000/attempts'
+                / context_error['attempt_id'] / 'attempt.json')
+    old_bytes = old_file.read_bytes()
+    receipt = request(cfg, run, exit_statuses=['ContextWindowExceededError'])
+    assert receipt['sample_count'] == 1
+    assert receipt['items'][0]['sample_key'] == context_error['sample_key']
+    factory, calls, _, _ = fake_runtime(monkeypatch, ['Submitted'])
+    new = run_manifest(cfg, run.name, resume=True, factory=factory)
+    assert [c[0] for c in calls] == ['a']
+    assert new[context_error['sample_key']]['attempt_id'] != context_error['attempt_id']
+    assert new[context_error['sample_key']]['effective_seed'] == context_error['effective_seed']
+    assert old_file.read_bytes() == old_bytes
+    for key, value in old.items():
+        if value['instance_id'] != 'a':
+            assert new[key] == value
+    with pytest.raises(ValueError, match='Only failed/blocked'):
+        request(cfg, run, request_id='limits-protected', exit_statuses=['LimitsExceeded'])
+
+
 def test_retry_source_tampering_is_rejected(cfg, monkeypatch):
     cfg = configure(cfg)
     run, _ = prepare(cfg)

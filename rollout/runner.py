@@ -318,7 +318,7 @@ def _execute_mini_attempt(cfg, run_id, task, factory, runtime, sample, context, 
                 agent.key_step_recorder = Recorder(env, key_settings, out)
             if key_settings.get('mode') == 'continuation':
                 from rollout.key_steps.service import continue_agent
-                info = continue_agent(agent, key_settings, child, out)
+                info = continue_agent(agent, key_settings, child, out, prompt=adapter.prompt(task))
             else:
                 info = agent.run(adapter.prompt(task))
             status, patch = info.get('exit_status', 'Unknown'), info.get('submission', '')

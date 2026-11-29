@@ -3,27 +3,37 @@
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 
-from application.execution.evidence import RunEvidence
+from application.execution.evidence import RunEvidence, record_evidence_timing
 from catalog.store import Task
 from core.io import artifact_reference, hash_json, identifier, owned_path, read_json, run_path, sha256
 from core.locking import file_lock
 
 
 def import_rollout(root, spec):
+    started = time.perf_counter()
+    phases = {}
     root = Path(root).resolve()
     source = Path(spec["source"]).resolve()
+    phase = time.perf_counter()
     original = read_json(source)
+    phases["source_read_seconds"] = time.perf_counter() - phase
+    phase = time.perf_counter()
     task = Task.model_validate(spec["task"]).model_dump()
+    phases["task_validate_seconds"] = time.perf_counter() - phase
     iid = original.get("instance_id", task["instance_id"])
     if iid != task["instance_id"]:
         raise ValueError("Trajectory belongs to another task")
-    if spec.get("expected_sha256") and sha256(source) != spec["expected_sha256"]:
+    phase = time.perf_counter()
+    source_digest = sha256(source)
+    phases["source_sha256_seconds"] = time.perf_counter() - phase
+    if spec.get("expected_sha256") and source_digest != spec["expected_sha256"]:
         raise ValueError("Source trajectory hash mismatch")
     info = original.get("info", {})
     run_id, attempt_id = identifier(spec["run_id"]), identifier(spec["attempt_id"])
-    digest = sha256(source)
+    digest = source_digest
     task_key = hash_json({k: task[k] for k in ["benchmark", "revision", "instance_id"]})
     # Same exact stored trajectory is not a new independent sample, regardless of destination run.
     rid = "r-" + hash_json({"task_key": task_key, "trajectory_sha256": digest})[:32]
@@ -63,6 +73,7 @@ def import_rollout(root, spec):
         if not workspace_subject:
             patch.parent.mkdir(parents=True, exist_ok=True)
         # Incomplete imports are recoverable; existing bytes must agree, never overwrite.
+        phase = time.perf_counter()
         if trajectory.exists() and sha256(trajectory) != digest:
             raise ValueError("Import destination contains different data")
         if not trajectory.exists():
@@ -71,6 +82,8 @@ def import_rollout(root, spec):
             patch.write_text(submission, encoding="utf-8")
         if sha256(trajectory) != digest:
             raise ValueError("Source changed during import")
+        phases["destination_copy_and_sha256_seconds"] = time.perf_counter() - phase
+        phases["source_bytes"] = source.stat().st_size
         row = {
             "task_key": task_key,
             "benchmark": task["benchmark"],
@@ -147,7 +160,13 @@ def import_rollout(root, spec):
             row["provenance"]["attempt_context"] = execution
         if workspace_subject:
             verify_subject(root, row)
+        phase = time.perf_counter()
         run_catalog.register_rollout(rid, row, task)
+        phases["catalog_register_seconds"] = time.perf_counter() - phase
+        phases["prepare_before_register_seconds"] = phase - started
+        phases["total_seconds"] = time.perf_counter() - started
+        record_evidence_timing(root, run_id, "rollout_import", rollout_id=rid,
+                               attempt_id=attempt_id, source_bytes=phases.pop("source_bytes", None), **phases)
         if subject_kind == "workspace" and spec.get("evaluation") is not None:
             report = Path(spec["evaluation_report"]).resolve()
             if not report.is_relative_to(run_path(root, run_id).resolve()):

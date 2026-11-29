@@ -65,4 +65,3 @@ def test_export_preserves_non_adapter_tensors_and_binds_source(tmp_path, monkeyp
     assert 'model-01.safetensors' in receipt['files']
     with pytest.raises(FileExistsError):
         export({'project_root': str(tmp_path)}, checkpoint=ckpt, base_model=base, output=out)
-

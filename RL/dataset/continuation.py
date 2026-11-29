@@ -78,8 +78,9 @@ def iter_groups(path, *, method, with_tokens=False):
     for group in payload["groups"]:
         if group["parent_id"] not in selected:
             continue
-        if [m["branch_id"] for m in group["members"]] != list(range(8)):
-            raise ValueError("Full original branch multiplicity required")
+        count = int(payload.get("branch_count", len(group["members"])))
+        if len(group["members"]) != count or len({m["branch_id"] for m in group["members"]}) != count:
+            raise ValueError("Continuation branch multiplicity differs from its sealed config")
         if not group["train_eligible"]:
             continue
         if group["zero_variance"]:
@@ -104,8 +105,8 @@ def objective(theta_by_member, reference_by_member, advantages, **options):
 
     from RL.grpo.objective import grpo_objective
 
-    if len(theta_by_member) != 8 or len(reference_by_member) != 8 or len(advantages) != 8:
-        raise ValueError("Expected eight logical members")
+    if not theta_by_member or len(theta_by_member) != len(reference_by_member) or len(theta_by_member) != len(advantages):
+        raise ValueError("GRPO member counts differ or are empty")
     theta = []
     ref = []
     for current, anchor in zip(theta_by_member, reference_by_member, strict=True):

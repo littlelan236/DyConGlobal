@@ -109,6 +109,42 @@ def plan(cfg, source_run, output):
     }
 
 
+def plan_legacy(manifest_path, output):
+    """Import a read-only historical source manifest with no replay sidecars."""
+    manifest = read_json(manifest_path)
+    source_cfg = manifest["source_config"]
+    source_count = int(manifest["source_branch_count"])
+    if source_count < 2 or not manifest.get("sources"):
+        raise ValueError("Historical manifest must include trajectories and original branch count")
+    settings = {
+        "mode": "source", "branch_count": source_count,
+        "continuation_branches": int(manifest.get("continuation_branches", 5)),
+        "branch_sample_seed": int(manifest.get("branch_sample_seed", 20261125)),
+        "record_entropy": False, "replay_mode": "relaxed",
+        "network_default": ("local-only" if source_cfg.get("environment", {}).get("network_mode") == "none"
+                            else "unknown-external"),
+    }
+    sources = []
+    for source in manifest["sources"]:
+        trajectory = Path(source["trajectory_path"])
+        if not trajectory.is_file():
+            raise FileNotFoundError("Imported historical trajectory is not mounted on this server: " + str(trajectory))
+        source = {**source, "trajectory_bytes": trajectory.stat().st_size}
+        boundaries, _ = __import__("rollout.key_steps.history", fromlist=["index"]).index(read_json(trajectory))
+        source["target_step"] = max((b["step"] for b in boundaries), default=-1)
+        sources.append(source)
+    plan_value = {
+        "schema": "key-step-plan-v1", "source_run": manifest["source_run"],
+        "source_config_hash": manifest["source_config_hash"], "source_config": source_cfg,
+        "source_branch_count": source_count, "replay_mode": "relaxed",
+        "settings": settings, "sources": sources,
+    }
+    publish(Path(output) / "plan.json", plan_value)
+    return {"sources": len(sources), "source_branch_count": source_count,
+            "continuation_branches": settings["continuation_branches"],
+            "replay_mode": "relaxed", "output": str(Path(output).resolve())}
+
+
 def source_decisions(source, scfg):
     from hidden.token_evidence import load_token_session
     from steering.datasets.sessions import full_decision
@@ -149,18 +185,21 @@ def select(cfg, plan_path, scan_run, output):
 
     planned = verify(read_json(plan_path), "key-step-plan-v1")
     root = cfg["project_root"]
-    scanned = load_plan(root, scan_run)
-    scan_settings = scanned["config"].get("key_steps") or {}
-    if (
-        scan_settings.get("mode") != "scan"
-        or scan_settings["inventory"]["source_run"] != planned["source_run"]
-    ):
-        raise ValueError("Scan belongs to another source")
-    source_cfg = load_plan(root, planned["source_run"])["config"]
-    if source_cfg["config_hash"] != planned["source_config_hash"]:
-        raise ValueError("Source config changed")
+    scanned = None
+    if planned.get("replay_mode") != "relaxed":
+        scanned = load_plan(root, scan_run)
+        scan_settings = scanned["config"].get("key_steps") or {}
+        if (scan_settings.get("mode") != "scan"
+                or scan_settings["inventory"]["source_run"] != planned["source_run"]):
+            raise ValueError("Scan belongs to another source")
+    if planned.get("replay_mode") == "relaxed":
+        source_cfg = planned["source_config"]
+    else:
+        source_cfg = load_plan(root, planned["source_run"])["config"]
+        if source_cfg["config_hash"] != planned["source_config_hash"]:
+            raise ValueError("Source config changed")
     scans = {}
-    for item in scanned["work_items"]["items"]:
+    for item in (scanned["work_items"]["items"] if scanned else []):
         work = (
             run_path(root, scan_run)
             / "rollout/tasks"
@@ -179,18 +218,28 @@ def select(cfg, plan_path, scan_run, output):
     for source in planned["sources"]:
         rid = source["rollout_id"]
         trajectory, decisions = source_decisions(source, source_cfg)
-        boundaries = rows(Path(source["attempt_dir"]) / "replay-boundaries.jsonl")
-        if hash_json(boundaries) != source["boundary_sha256"]:
-            raise ValueError("Source boundary records changed")
-        bystep = {r["step"]: r for r in boundaries}
-        eligible = {r["step"] for r in scans.get(rid, {}).get("boundaries", []) if r["eligible"]}
+        if planned.get("replay_mode") == "relaxed":
+            from rollout.key_steps.history import index as history_index
+            boundaries, _ = history_index(trajectory)
+            bystep = {r["step"]: r for r in boundaries if not r.get("unverifiable")}
+            eligible = set(bystep)
+        else:
+            boundaries = rows(Path(source["attempt_dir"]) / "replay-boundaries.jsonl")
+            if hash_json(boundaries) != source["boundary_sha256"]:
+                raise ValueError("Source boundary records changed")
+            bystep = {r["step"]: r for r in boundaries}
+            eligible = {r["step"] for r in scans.get(rid, {}).get("boundaries", []) if r["eligible"]}
         signals = []
         usable = {}
         reasons = {}
+        record_entropy = bool((planned.get("settings") or {}).get(
+            "record_entropy", (source_cfg.get("key_steps") or {}).get("record_entropy", True)
+        ))
         for row in decisions:
             t = row["step"]
             branches = row["decision"]["candidates"]
-            sig = signal(t, branches)
+            expected = int(planned.get("source_branch_count") or source_cfg.get("parallel", {}).get("branch_count", 8))
+            sig = signal(t, branches, expected=expected)
             signals.append(sig)
             entropy = []
             valid = sig["complete"] and t in eligible and t in bystep
@@ -198,10 +247,12 @@ def select(cfg, plan_path, scan_run, output):
                 stat = b.get("generation_entropy") or {}
                 e = stat.get("entropy_mean")
                 valid &= (
-                    stat.get("semantics") == "sampler_distribution_entropy_nats_v1"
-                    and type(e) in (int, float)
-                    and math.isfinite(e)
-                    and stat.get("entropy_count", 0) > 0
+                    (not record_entropy or (
+                        stat.get("semantics") == "sampler_distribution_entropy_nats_v1"
+                        and type(e) in (int, float)
+                        and math.isfinite(e)
+                        and stat.get("entropy_count", 0) > 0
+                    ))
                     and bool(b.get("response"))
                     and bool(b.get("ledger_ref"))
                     and not b.get("reasoning_loop")
@@ -209,8 +260,10 @@ def select(cfg, plan_path, scan_run, output):
                 )
                 if e is not None:
                     entropy.append(e)
-            if valid and len(branches) == 8:
-                usable[t] = {**row, "entropy": math.fsum(entropy) / 8}
+            if valid and len(branches) == expected:
+                usable[t] = {**row}
+                if record_entropy:
+                    usable[t]["entropy"] = math.fsum(entropy) / expected
             else:
                 reasons[t] = "replay_or_full_candidate_score_entropy_evidence_unavailable"
         peaks, params = detect(signals)
@@ -220,8 +273,9 @@ def select(cfg, plan_path, scan_run, output):
         methods = {
             "adaptive": adaptive,
             "random": sorted(rng.sample(sorted(usable), k)),
-            "entropy": sorted(sorted(usable, key=lambda t: (-usable[t]["entropy"], t))[:k]),
         }
+        if record_entropy:
+            methods["entropy"] = sorted(sorted(usable, key=lambda t: (-usable[t]["entropy"], t))[:k])
         audit = {
             "rollout_id": rid,
             "K": k,
@@ -229,13 +283,18 @@ def select(cfg, plan_path, scan_run, output):
             "peaks": peaks,
             "parameters": params,
             "methods": methods,
+            "record_entropy": record_entropy,
             "excluded": reasons,
         }
         audits.append(audit)
+        requested = int((planned.get("settings") or {}).get("continuation_branches", 5))
+        branch_seed = int((planned.get("settings") or {}).get("branch_sample_seed", 20261125))
+        branch_rng = random.Random(int(hash_json([planned["source_config_hash"], rid, branch_seed])[:16], 16))
+        branch_ids = sorted(branch_rng.sample(range(expected), min(requested, expected)))
         for t in sorted(set().union(*[set(v) for v in methods.values()])):
             row = usable[t]
             parent = "p-" + hash_json([source["source_run_id"], rid, t])[:32]
-            for b in range(8):
+            for b in branch_ids:
                 children.append(
                     {
                         "child_id": "c-" + hash_json([parent, b])[:32],
@@ -263,9 +322,14 @@ def select(cfg, plan_path, scan_run, output):
         Path(output) / "inventory.json",
         {
             "schema": "key-step-inventory-v1",
-            "branch_count": 8,
+            "branch_count": len(branch_ids) if children else 0,
+            "source_branch_count": expected,
+            "continuation_branches": int((planned.get("settings") or {}).get("continuation_branches", 5)),
+            "replay_mode": planned.get("replay_mode", "strict"),
             "source_run": planned["source_run"],
             "source_config_hash": planned["source_config_hash"],
+            "source_config": source_cfg if planned.get("replay_mode") == "relaxed" else None,
+            "source_selection": source_cfg.get("selection") if planned.get("replay_mode") == "relaxed" else None,
             "selector": VERSION,
             "scan_run": scan_run,
             "audits": audits,
@@ -274,28 +338,45 @@ def select(cfg, plan_path, scan_run, output):
     )
     options = {**planned["settings"], "mode": "continuation", "inventory": inventory}
     Path(output, "continuation.yaml").write_text(yaml.safe_dump(options, sort_keys=False), encoding="utf8")
+    if planned.get("replay_mode") == "relaxed":
+        task_ids = sorted({s["instance_id"] for s in planned["sources"]})
+        write_json(Path(output) / "tasks.json", task_ids)
     return {
         "children": len(children),
         "parents": len({x["parent_id"] for x in children}),
+        "tasks_file": str(Path(output, "tasks.json").resolve()) if planned.get("replay_mode") == "relaxed" else None,
         "output": str(Path(output).resolve()),
         "continuation_config": str(Path(output, "continuation.yaml").resolve()),
     }
 
 
-def continue_agent(agent, settings, child, out):
+def continue_agent(agent, settings, child, out, *, prompt=None):
     source = child["source"]
-    boundaries = rows(Path(source["attempt_dir"]) / "replay-boundaries.jsonl")
-    if hash_json(boundaries) != source["boundary_sha256"]:
-        raise ReplayMismatch("Boundary evidence changed")
+    relaxed = settings.get("replay_mode", "strict") == "relaxed"
+    if relaxed:
+        from rollout.key_steps.history import index as history_index
+        raw = read_json(source["trajectory_path"])
+        boundaries, _ = history_index(raw)
+    else:
+        boundaries = rows(Path(source["attempt_dir"]) / "replay-boundaries.jsonl")
+        if hash_json(boundaries) != source["boundary_sha256"]:
+            raise ReplayMismatch("Boundary evidence changed")
     target = source["target_step"] if settings["mode"] == "scan" else child["step"]
-    boundary = replay(
-        agent.env, source["attempt_dir"], settings, target, Path(out) / "replay-validation.json"
-    )
+    if relaxed:
+        from rollout.key_steps.history import replay as replay_history
+        boundary = replay_history(agent.env, raw, target, Path(out) / "replay-validation.json")
+    else:
+        boundary = replay(
+            agent.env, source["attempt_dir"], settings, target, Path(out) / "replay-validation.json"
+        )
     if settings["mode"] == "scan":
         return {"exit_status": "ReplayValidated", "submission": ""}
     raw = read_json(source["trajectory_path"])
     history = raw["messages"][: boundary["message_index"]]
-    if hash_json(agent.model._prepare_messages_for_api(history)) != boundary["history_sha256"]:
+    history_sha = hash_json(agent.model._prepare_messages_for_api(history))
+    if relaxed:
+        boundary["history_sha256"] = history_sha
+    elif history_sha != boundary["history_sha256"]:
         raise ReplayMismatch("Historical prompt changed")
     decision = read_json(child["decision_path"])
     if hash_json(decision) != child["decision_sha256"]:
@@ -311,7 +392,11 @@ def continue_agent(agent, settings, child, out):
         or not native.get("output_token_ids")
     ):
         raise ReplayMismatch("Injected native branch identity mismatch")
-    state = boundary["agent"]
+    if relaxed:
+        from rollout.key_steps.history import agent_state
+        state = agent_state(agent, raw, boundary, {"task": prompt or ""})
+    else:
+        state = boundary["agent"]
     agent.messages = copy.deepcopy(history)
     # Source query increments n_calls before querying. Boundary is before that.
     agent.n_calls = state["n_calls"]
@@ -425,6 +510,7 @@ def seal(cfg, run_id, output):
             methods[method].add(parent)
     from RL.dataset.continuation import member_turns
 
+    branch_count = int((settings.get("inventory") or {}).get("branch_count", 8))
     for members in groups.values():
         for member in members:
             member["native_coverage"] = False
@@ -441,13 +527,13 @@ def seal(cfg, run_id, output):
     for parent, members in sorted(groups.items()):
         members.sort(key=lambda x: x["branch_id"])
         complete = (
-            len(members) == 8
-            and [m["branch_id"] for m in members] == list(range(8))
+            len(members) == branch_count
+            and [m["branch_id"] for m in members] == sorted(m["branch_id"] for m in members)
             and all(m["reward"] is not None for m in members)
         )
         rewards = [m["reward"] for m in members] if complete else []
-        mean = sum(rewards) / 8 if complete else None
-        std = math.sqrt(sum((x - mean) ** 2 for x in rewards) / 8) if complete else None
+        mean = sum(rewards) / branch_count if complete else None
+        std = math.sqrt(sum((x - mean) ** 2 for x in rewards) / branch_count) if complete else None
         for member in members:
             member["advantage"] = (member["reward"] - mean) / (std + 1e-8) if complete else None
         sealed.append(
@@ -480,7 +566,7 @@ def seal(cfg, run_id, output):
             "run_id": run_id,
             "project_root": cfg["project_root"],
             "config_hash": loaded["config"]["config_hash"],
-            "branch_count": 8,
+            "branch_count": branch_count,
             "groups": sealed,
             "methods": {k: sorted(v) for k, v in methods.items()},
             "data_ready": bool(sealed) and all(g["complete"] and g["native_coverage"] for g in sealed),

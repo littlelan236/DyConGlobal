@@ -221,6 +221,7 @@ def test_source_and_scan_run_plans_roundtrip_without_mutating_source(cfg, monkey
         mode="parallel_consensus",
         branch_count=4,
         estimator_ref=str(manifest),
+        decision_ttl_seconds=config["timeouts"]["model_seconds"] + 60,
         save_sites=[3],
         fallback_policy="stop",
     ).model_dump()

@@ -116,7 +116,7 @@ def _legacy_environment_overrides(cfg: dict, instance: dict) -> dict:
     return overrides
 
 
-def environment_overrides(cfg: dict, instance: dict) -> dict:
+def _profile_environment_overrides(cfg: dict, instance: dict) -> dict:
     """Apply an explicitly frozen, content-bound environment control profile.
 
     Legacy runs have no profile variables and retain their existing policy.
@@ -154,7 +154,72 @@ def environment_overrides(cfg: dict, instance: dict) -> dict:
     # silently replacing a separately declared user pin.
     pins[repo] = retained + requirements
     overrides['repo_pins'] = pins
-    if row.get('variables'):
+    if row.get('variables') or row.get('resources'):
         overrides['variables'] = {
-            **variables, **overrides.get('variables', {}), **row['variables']}
+            **variables, **overrides.get('variables', {}), **row.get('variables', {})}
+        if row.get('resources'):
+            import json
+            overrides['variables']['DYCON_SWEBENCH_RESOURCES'] = json.dumps(row['resources'], sort_keys=True)
     return overrides
+
+
+def environment_overrides(cfg: dict, instance: dict) -> dict:
+    """Frozen task configuration takes precedence over compatibility defaults."""
+    overrides = _profile_environment_overrides(cfg, instance)
+    explicit = instance.get("environment_overrides") or {}
+    for key, value in explicit.items():
+        if key == "variables":
+            overrides[key] = {**cfg["environment"].get(key, {}),
+                              **overrides.get(key, {}), **value}
+        elif key == "repo_pins":
+            from packaging.requirements import Requirement
+            from packaging.utils import canonicalize_name
+            pins = {**cfg["environment"].get(key, {}), **overrides.get(key, {})}
+            for repo, specs in value.items():
+                names = {canonicalize_name(Requirement(spec).name) for spec in specs}
+                pins[repo] = [spec for spec in pins.get(repo, [])
+                              if canonicalize_name(Requirement(spec).name) not in names] + specs
+            overrides[key] = pins
+        else:
+            overrides[key] = value
+    legacy_iterable = overrides.get("variables", {}).get("DYCON_SWEBENCH_LEGACY_ITERABLE")
+    if legacy_iterable is not None and (
+        legacy_iterable != "1"
+        or instance["instance_id"] != "sympy__sympy-13865"
+        or instance["repo"] != "sympy/sympy"
+        or explicit.get("variables", {}).get("DYCON_SWEBENCH_LEGACY_ITERABLE") != "1"
+    ):
+        raise ValueError("Legacy Iterable compatibility requires explicit sympy-13865 configuration")
+    from runtime.containers.historical_runtime import validate
+    from runtime.containers.tools import validate as validate_tools
+
+    validate(instance, {**overrides, "variables": {**cfg["environment"].get("variables", {}), **overrides.get("variables", {})}})
+    validate_tools(instance, {**overrides, "variables": {**cfg["environment"].get("variables", {}), **overrides.get("variables", {})}})
+    return overrides
+
+
+def legacy_iterable_bootstrap(variables: dict) -> str:
+    """Restore the Python 3.7 spelling of Iterable for a frozen legacy task."""
+    if variables.get("DYCON_SWEBENCH_LEGACY_ITERABLE") != "1":
+        return ""
+    import shlex
+
+    code = """import sys, sysconfig
+from pathlib import Path
+if sys.version_info[:2] != (3, 9):
+    raise RuntimeError('Expected Python 3.9 for Iterable compatibility')
+path = Path(sysconfig.get_path('purelib')) / 'dycon_legacy_iterable.pth'
+line = ("import collections, collections.abc, os; "
+        "os.environ.get('DYCON_SWEBENCH_LEGACY_ITERABLE') == '1' and "
+        "collections.__dict__.setdefault('Iterable', collections.abc.Iterable)\\n")
+try:
+    with path.open('x', encoding='ascii') as stream:
+        stream.write(line)
+except FileExistsError:
+    if path.is_symlink() or path.read_text(encoding='ascii') != line:
+        raise RuntimeError('Conflicting Iterable compatibility startup file')
+"""
+    verify = "import collections, collections.abc; assert collections.Iterable is collections.abc.Iterable"
+    return ("python -c " + shlex.quote(code)
+            + " && python -W error::DeprecationWarning -c " + shlex.quote(verify)
+            + " && echo DYCON_LEGACY_ITERABLE_READY")

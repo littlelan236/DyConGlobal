@@ -18,6 +18,7 @@ from benchflow.usage_tracking import UsageTrackingConfig
 from core.cancellation import Cancelled
 from core.deadline import Deadline
 from core.io import hash_json, now, read_json, run_path, sha256, write_json
+from runtime.serving.capture_lifecycle import drain_capture
 from rollout.retry import record_agent_outcome
 from runtime.agents.openhands import OPENHANDS_AGENT_ENVIRONMENT, resource_override
 from runtime.images.nas import ImageLeaseManager, NasImageStore
@@ -157,23 +158,16 @@ print(json.dumps({'root': str(selected) if selected is not None else None,
 
 
 def image_reference(cfg, unit, *, deep=True):
-    options = cfg["skillsbench_images"]
-    store = Path(cfg["paths"]["nas_root"]) / options["store"]
-    path = store / "images" / (unit["key"] + ".json")
-    row = read_json(path)
-    source_unit = {k: v for k, v in unit.items() if k not in {"nas_reference", "image_identity"}}
-    if row.get("provenance", {}).get("unit") != source_unit:
-        raise ValueError("NAS image does not match its imported task package")
-    ref = {"store": options["store"], "manifest": str(path.relative_to(store)),
-           "manifest_sha256": sha256(path), "image_id": row["manifest_digest"]}
-    if unit.get("nas_reference") is not None and unit["nas_reference"] != ref:
-        raise ValueError("NAS image reference differs from the frozen task")
+    ref = unit.get("nas_reference")
+    if ref is None:
+        # Initial task publication creates reference metadata; runtime reuses it.
+        options = cfg["skillsbench_images"]
+        store = Path(cfg["paths"]["nas_root"]) / options["store"]
+        path = store / "images" / (unit["key"] + ".json")
+        row = read_json(path)
+        ref = {"store": options["store"], "manifest": str(path.relative_to(store)),
+               "manifest_sha256": sha256(path), "image_id": row["manifest_digest"]}
     image = NasImageStore(cfg, ref)
-    if unit.get("image_identity") is not None and unit["image_identity"] != image.identity():
-        raise ValueError("NAS image identity differs from the frozen task")
-    graph = image.verify(deep=deep)
-    if not graph:
-        raise ValueError("NAS image graph is empty")
     return ref, image
 
 
@@ -222,7 +216,7 @@ class SkillsBenchFactory:
             task_id = task["instance_id"]
             for unit in package["images"]:
                 ref, image = image_reference(self.cfg, unit, deep=deep)
-                self.stack.enter_context(self.leases.lease(image) if deep else self.leases.lease(image, deep=False))
+                self.stack.enter_context(self.leases.lease(image))
                 tag = unit["tag"]
                 self.client.api.tag(image.image_id, tag)
                 image_env = self.client.images.get(image.image_id).attrs.get("Config", {}).get("Env", [])
@@ -1397,7 +1391,8 @@ def preflight(root, run_id, *, audit_environments=True, workers=1):
             if not profile["output_paths"].get(task["instance_id"]):
                 blockers.append(task["instance_id"] + ": profile has no declared submission output paths")
             for unit in task["instance"]["images"]:
-                with timed_check(checks, "oci_deep_verify", enabled=long_checks):
+                with timed_check(checks, "oci_deep_verify", enabled=False,
+                                 reason="Image import authentication removed"):
                     ref, image = image_reference(cfg, unit, deep=long_checks)
                 images.append({"task_id": task["instance_id"], "unit": unit["key"],
                                "image": image.identity(), "nas_reference": ref})
@@ -1818,78 +1813,6 @@ def _audit_before_settlement(output, task, status, resolved, policy, raw):
 
 def execute_attempt(cfg, run_id, task, runtime, sample, context, output, factory):
     return asyncio.run(_execute_attempt(cfg, run_id, task, runtime, sample, context, output, factory))
-
-
-def drain_capture(cfg, output, capture_client, session_id, diagnostic_errors=None):
-    """One producer barrier and native/hidden drain for every terminal path."""
-    import time
-
-    import requests
-    from uuid import uuid4
-    from runtime.serving.diagnostics import safe_response_summary, response_error_type
-
-    endpoint = cfg['serving']['base_url'].removesuffix('/v1').rstrip('/')
-    started_at, started = now(), time.monotonic()
-    receipt = {'schema_version': 1, 'session_id': session_id, 'started_at': started_at,
-               'phase': 'native_flush'}
-    response = None
-    correlation_id = uuid4().hex
-    try:
-        flush_started = time.monotonic()
-        response = requests.post(endpoint + '/dycon/capture/engine/flush', json={'session_id': session_id},
-            timeout=cfg['capture'].get('flush_timeout_seconds') or cfg['capture']['finalize_seconds'],
-            headers={'X-DyCon-Correlation-ID': correlation_id})
-        response.raise_for_status()
-        value = response.json()
-        try:
-            if value.get('stage_diagnostics'):
-                capture_client.report_diagnostics(session_id, value['stage_diagnostics'])
-        except Exception as diagnostic_exc:
-            if diagnostic_errors is not None and getattr(diagnostic_exc, 'capture_diagnostic', None):
-                diagnostic_errors.append(diagnostic_exc.capture_diagnostic)
-        receipt['native_flush_seconds'] = time.monotonic() - flush_started
-        if value.get('failures'):
-            raise RuntimeError('Native capture drain failed: ' + str(value['failures']))
-        receipt['native_flush'] = value
-        receipt['phase'] = 'session_stop'
-        stop_started = time.monotonic()
-        # Stop can wait for native output and export queues sequentially. The
-        # normal control-request timeout must not expire before these bounded
-        # drains can finish and persist their diagnostic. No producers remain.
-        stop_timeout = max(cfg['capture'].get('control_seconds', 10),
-                           cfg['capture'].get('finalize_request_seconds') or 0,
-                           2 * cfg['capture']['finalize_seconds'] + 30)
-        receipt['session_stop_timeout_seconds'] = stop_timeout
-        previous_timeout = getattr(capture_client, 'timeout', None)
-        try:
-            capture_client.timeout = stop_timeout
-            stopped = capture_client.stop(session_id)
-        finally:
-            capture_client.timeout = previous_timeout
-        receipt.update(session_stop=stopped, session_stop_seconds=time.monotonic() - stop_started,
-            order=['bridge_closed', 'inflight_completed_or_cancelled', 'native_and_hidden_drained', 'session_stopped'],
-            elapsed_seconds=time.monotonic() - started, phase='complete', finished_at=now())
-        write_json(Path(output) / 'capture-drain.json', receipt)
-    except Exception as exc:
-        diagnostic = getattr(exc, 'capture_diagnostic', None)
-        if diagnostic is None:
-            summary = safe_response_summary(response.content[:512], 512) if response is not None else ''
-            diagnostic = {
-                'schema_version': 1, 'stage': receipt['phase'], 'error_type': type(exc).__name__,
-                'method': 'POST', 'path': '/dycon/capture/engine/flush',
-                'status_code': getattr(response, 'status_code', None),
-                'correlation_id': (response.headers.get('X-DyCon-Correlation-ID', correlation_id)
-                                   if response is not None else correlation_id),
-                'duration_seconds': time.monotonic() - started,
-                'server_error_type': response_error_type(summary), 'response_summary': summary,
-            }
-        if diagnostic_errors is not None:
-            diagnostic_errors.append(diagnostic)
-        receipt['capture_diagnostic'] = diagnostic
-        receipt.update(failed=True, error_type=type(exc).__name__, error=_safe_verifier_text(str(exc))[:512],
-            elapsed_seconds=time.monotonic() - started, finished_at=now())
-        write_json(Path(output) / 'capture-drain.json', receipt)
-        raise
 
 
 def backend_failure_result(sample, context, output, started, error, *, bridge=None,

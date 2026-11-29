@@ -3,8 +3,10 @@ def register(subparsers):
     q=p.add_subparsers(dest="rl_dataset_command",required=True)
     p = q.add_parser("key-step-plan", help="Freeze B=8 mother trajectories and prepare a CPU replay scan")
     p.add_argument("--source-run", required=True); p.add_argument("--output", required=True)
+    p = q.add_parser("key-step-legacy-plan", help="Import an existing historical run for relaxed replay continuations")
+    p.add_argument("--manifest", required=True); p.add_argument("--output", required=True)
     p = q.add_parser("key-step-select", help="Select adaptive/random/entropy equal-K points after replay scans")
-    p.add_argument("--plan", required=True); p.add_argument("--scan-run", required=True); p.add_argument("--output", required=True)
+    p.add_argument("--plan", required=True); p.add_argument("--scan-run"); p.add_argument("--output", required=True)
     p = q.add_parser("key-step-seal", help="Seal terminal reward continuation groups after formal harness scoring")
     p.add_argument("--run", required=True); p.add_argument("--output", required=True)
     probe = q.add_parser("branch-probe", help="Validate inputs for a paired branch probe")
@@ -27,6 +29,8 @@ def execute(args,cfg):
         from rollout.key_steps import service
         if args.rl_dataset_command == "key-step-plan":
             return service.plan(cfg, args.source_run, args.output)
+        if args.rl_dataset_command == "key-step-legacy-plan":
+            return service.plan_legacy(args.manifest, args.output)
         if args.rl_dataset_command == "key-step-select":
             return service.select(cfg, args.plan, args.scan_run, args.output)
         return service.seal(cfg, args.run, args.output)

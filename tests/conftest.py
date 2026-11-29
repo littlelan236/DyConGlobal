@@ -16,6 +16,7 @@ def cfg(tmp_path):
     raw["agent"].update(backend="minisweagent", profile_ref=None)
     raw["agent"].pop("condenser_max_tokens", None)  # Generic fixtures retain legacy profile policy.
     raw["execution"]["sample_completion_token_budget"] = None
+    raw["timeouts"]["model_seconds"] = 28800  # Match default parallel TTL in synthetic fixtures.
     raw["generation"].update(thinking_token_budget=None, require_reasoning_close=False)
     raw["paths"]["artifact_roots"] = {}
     raw["paths"]["artifact_scan_roots"] = []
@@ -31,6 +32,7 @@ def cfg(tmp_path):
         raw["harbor"].pop("task_apt_mirror", None)
         raw["harbor"].pop("task_resource_cache", None)
         raw["harbor"].pop("task_resource_cache_sha256", None)
+        raw["harbor"].pop("task_preparation", None)  # Host Terminal-Bench policy is not a generic SWE fixture.
     raw["hidden"]["adapter"] = "vllm_eager"
     raw["hidden"]["vllm"] = {"gpus": [0], "tensor_parallel_size": 1}
     raw["steering"].update(enabled=False, payload=None)

@@ -10,7 +10,8 @@ from rollout.key_steps import service
 from rollout.key_steps.state import append
 
 
-def test_select_equal_k_common_u_original_eight_members_and_immutable_output(tmp_path, monkeypatch):
+@pytest.mark.parametrize("record_entropy", [True, False])
+def test_select_equal_k_common_u_original_eight_members_and_immutable_output(tmp_path, monkeypatch, record_entropy):
     root = tmp_path
     source = {
         "rollout_id": "mother-1",
@@ -52,6 +53,9 @@ def test_select_equal_k_common_u_original_eight_members_and_immutable_output(tmp
             }
             for b in range(8)
         ]
+        if not record_entropy:
+            for candidate in candidates:
+                candidate.pop("generation_entropy")
         records.append(
             {
                 "step": t,
@@ -68,7 +72,7 @@ def test_select_equal_k_common_u_original_eight_members_and_immutable_output(tmp
         scan / "attempts/a0/replay-validation.json",
         {"boundaries": [{"step": t, "eligible": t != 9} for t in range(len(values))]},
     )
-    scfg = {"config_hash": "hash", "selection": {"tasks": {"t": {"instance": {"repo": "org/repo"}}}}}
+    scfg = {"config_hash": "hash", "key_steps": {"mode": "source", "record_entropy": record_entropy}, "selection": {"tasks": {"t": {"instance": {"repo": "org/repo"}}}}}
     scan_plan = {
         "config": {"key_steps": {"mode": "scan", "inventory": {"source_run": "mother"}}},
         "work_items": {
@@ -84,12 +88,14 @@ def test_select_equal_k_common_u_original_eight_members_and_immutable_output(tmp
     inventory = read_json(root / "selected/inventory.json")
     audit = inventory["audits"][0]
     assert audit["K"] == 1 and audit["methods"]["adaptive"] == [3]
+    expected_methods = {"adaptive", "random"} | ({"entropy"} if record_entropy else set())
+    assert set(audit["methods"]) == expected_methods
     assert 9 not in audit["U"]
     assert all(len(steps) == 1 and set(steps) <= set(audit["U"]) for steps in audit["methods"].values())
-    assert len(inventory["children"]) == 8 * len(set().union(*map(set, audit["methods"].values())))
+    assert len(inventory["children"]) == 5 * len(set().union(*map(set, audit["methods"].values())))
     assert len({x["child_id"] for x in inventory["children"]}) == report["children"]
     service.select({"project_root": str(root)}, root / "plan.json", "scan", root / "selected")
-    records[0]["decision"]["candidates"][0]["generation_entropy"]["entropy_mean"] = 1000.0
+    records[0]["decision"]["candidates"][0]["score"] = 1000.0
     with pytest.raises(ValueError, match="Immutable"):
         service.select({"project_root": str(root)}, root / "plan.json", "scan", root / "selected")
 

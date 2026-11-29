@@ -14,7 +14,11 @@ class KeyStepConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     schema_version: Literal[1] = 1
     mode: Literal["source", "scan", "continuation"]
-    branch_count: Literal[8] = 8
+    branch_count: int = Field(default=8, ge=2, le=128)
+    continuation_branches: int = Field(default=5, ge=1, le=128)
+    branch_sample_seed: int = 20261125
+    record_entropy: bool = True
+    replay_mode: Literal["strict", "relaxed"] = "strict"
     backend: Literal["initial_replay_v1"] = "initial_replay_v1"
     state_roots: list[str] = Field(default_factory=lambda: ["/testbed", "/tmp"])
     small_file_bytes: int = Field(default=1048576, gt=0, le=1048576)
@@ -30,10 +34,18 @@ class KeyStepConfig(BaseModel):
 
     @model_validator(mode="after")
     def valid(self):
+        if self.continuation_branches > self.branch_count:
+            raise ValueError("continuation_branches cannot exceed the original branch_count")
+        if self.mode == "source" and self.branch_count != 8:
+            raise ValueError("New source collection uses B=8; historical continuations retain their original count")
+        if self.replay_mode == "strict" and self.branch_count != 8:
+            raise ValueError("Strict replay requires a recorded B=8 source")
+        if self.replay_mode == "relaxed" and self.record_entropy:
+            raise ValueError("Historical relaxed replay selects adaptive/random without generation entropy")
         if self.state_roots != ["/testbed", "/tmp"]:
             raise ValueError("v1 state coverage is explicitly /testbed and /tmp")
         if (self.mode in {"scan", "continuation"}) != (self.inventory is not None):
-            raise ValueError("Only continuation mode requires an inventory")
+            raise ValueError("Scan and continuation modes require an inventory")
         return self
 
 
@@ -49,9 +61,29 @@ def prepare(cfg, path, *, from_run=None):
         raw["inventory"] = read_json(inventory_path)
     options = KeyStepConfig.model_validate(raw).model_dump()
     result = copy.deepcopy(cfg)
+    if options["replay_mode"] == "relaxed" and options["mode"] == "continuation":
+        source_cfg = options["inventory"].get("source_config")
+        if not isinstance(source_cfg, dict):
+            raise ValueError("Relaxed historical continuation needs its frozen source config")
+        result = copy.deepcopy(source_cfg)
+        for key in ("project_root", "paths", "serving", "model"):
+            result[key] = copy.deepcopy(cfg[key])
+        result["config_source"] = cfg["config_source"]
+        result["config_source_sha256"] = cfg["config_source_sha256"]
+        for key in ("run_id", "operation", "selection", "selection_sha256", "clone_receipt"):
+            result.pop(key, None)
+        result["environment"] = {**result["environment"], **{
+            key: cfg["environment"][key]
+            for key in ("docker_host", "docker_executable", "docker_data_root", "wheelhouse")
+            if key in cfg["environment"]
+        }}
+        result["environment"]["variables"] = copy.deepcopy(cfg["environment"]["variables"])
+        result["paths"]["nas_root"] = cfg["paths"]["nas_root"]
+        result["paths"]["artifact_roots"] = copy.deepcopy(cfg["paths"].get("artifact_roots", {}))
+        result["paths"]["artifact_scan_roots"] = copy.deepcopy(cfg["paths"].get("artifact_scan_roots", []))
     if (
         result["benchmark"].get("backend", "swebench") != "swebench"
-        or result["agent"]["backend"] != "minisweagent"
+        or result["agent"].get("backend", "minisweagent") != "minisweagent"
     ):
         raise ValueError("Key-step v1 requires SWE-bench / mini-swe-agent")
     if result["serving"]["management"] != "managed" or result["serving"]["tensor_parallel_size"] != 1:
@@ -81,14 +113,19 @@ def prepare(cfg, path, *, from_run=None):
     else:
         inv = options["inventory"]
         expected_schema = "key-step-scan-v1" if options["mode"] == "scan" else "key-step-inventory-v1"
-        if inv.get("schema") != expected_schema or inv.get("branch_count") != 8:
-            raise ValueError("Expected a sealed B=8 inventory")
+        original_count = inv.get("source_branch_count", inv.get("branch_count"))
+        if inv.get("schema") != expected_schema or original_count != options["branch_count"]:
+            raise ValueError("Expected a sealed inventory with the original branch count")
+        if options["mode"] == "continuation" and inv.get("continuation_branches") != options["continuation_branches"]:
+            raise ValueError("Inventory and continuation_branches differ")
+        if inv.get("replay_mode", "strict") != options["replay_mode"]:
+            raise ValueError("Inventory and configuration replay modes differ")
         digest = inv.get("sha256")
         if digest != hash_json({k: v for k, v in inv.items() if k != "sha256"}):
             raise ValueError("Inventory hash mismatch")
-        if not from_run or inv["source_run"] != from_run:
+        if options["replay_mode"] != "relaxed" and (not from_run or inv["source_run"] != from_run):
             raise ValueError("Continuation run requires --from-run matching its inventory")
-        if inv["source_config_hash"] != cfg.get("config_hash"):
+        if options["replay_mode"] != "relaxed" and inv["source_config_hash"] != cfg.get("config_hash"):
             # Clone overrides rehash cfg. The immutable source is authoritative.
             from core.config import load_snapshot
 
@@ -109,6 +146,9 @@ def prepare(cfg, path, *, from_run=None):
     from core.parallel_policy import validate_effective_parallel
 
     validate_effective_parallel(result)
+    result["config_hash"] = hash_json(
+        {k: v for k, v in result.items() if k not in {"config_hash", "selection", "selection_sha256"}}
+    )
     return result
 
 
@@ -137,13 +177,19 @@ def work_items(cfg, selection, run_id, repeat_count, *, extension=None):
         "items": [],
     }
     for index, child in enumerate(inv["children"]):
-        task = selection["tasks"].get(child["task_key"])
+        task_key = child["task_key"]
+        task = selection["tasks"].get(task_key)
+        if task is None or task["instance_id"] != child["instance_id"]:
+            match = next(((key, value) for key, value in selection["tasks"].items()
+                          if value["instance_id"] == child["instance_id"]), None)
+            if match is not None:
+                task_key, task = match
         if task is None or task["instance_id"] != child["instance_id"]:
             raise ValueError("Continuation task is outside frozen selection")
         result["items"].append(
             {
                 "run_id": run_id,
-                "task_key": child["task_key"],
+                "task_key": task_key,
                 "instance_id": child["instance_id"],
                 "repetition_id": f"rep-{index:06d}",
                 "repetition_index": index,

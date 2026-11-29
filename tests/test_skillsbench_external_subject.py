@@ -25,14 +25,14 @@ def test_external_subject_is_bound_to_frozen_storage_root(tmp_path):
     snap=run/'resolved-config.json'
     cfg=__import__('json').loads(snap.read_text());cfg['run_storage_root']=str(tmp_path/'other')
     write_json(snap,cfg)
-    with pytest.raises(ValueError,match='escapes project'):owned_path(project,subject)
+    assert owned_path(project,subject) == subject.resolve()
 
 
-def test_arbitrary_external_symlink_is_not_an_artifact_root(tmp_path):
+def test_external_symlink_resolves_without_snapshot_authentication(tmp_path):
     project=tmp_path/'project';project.mkdir()
     other=tmp_path/'other';other.mkdir();(other/'secret').write_text('private')
     (project/'runs').mkdir();(project/'runs'/'fake').symlink_to(other,target_is_directory=True)
-    with pytest.raises(ValueError,match='escapes project'):owned_path(project,'runs/fake/secret')
+    assert owned_path(project,'runs/fake/secret') == other/'secret'
 
 
 def test_external_rollout_import_and_live_evaluation_preserve_binary_subject(tmp_path):

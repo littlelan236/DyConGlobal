@@ -107,8 +107,8 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
         if tasks_file or partition is not None:
             raise ValueError('A frozen clone accepts only an optional --task-id subset')
         source = load_plan(root, identifier(from_run))
-        if operation != 'rollout' or source['plan']['operation'] != operation:
-            raise ValueError('Frozen cloning requires a rollout source and destination')
+        if operation not in {'rollout', 'harness'} or source['plan']['operation'] != operation:
+            raise ValueError('Frozen cloning requires matching rollout or harness operations')
         if repeat_count != source['plan']['repeat_count']:
             raise ValueError('Frozen cloning retains source repeat_count')
         allowed = {'serving.gpus', 'serving.tensor_parallel_size', 'serving.base_url',
@@ -119,8 +119,12 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
                    'generation.max_tokens', 'generation.thinking_token_budget',
                    'generation.require_reasoning_close',
                    'webarena.environment_pool_ref', 'webarena.browser_image_ref',
-                   'parallel.estimator_ref',
+                   'parallel.estimator_ref', 'environment.docker_host',
                    'paths.artifact_roots', 'model.verify_identity'}
+        if operation == 'harness':
+            allowed = {'environment.wheelhouse', 'environment.variables',
+                       'execution.harness_workers', 'execution.infrastructure_retry_limit',
+                       'timeouts.evaluation_seconds'}
         cfg = copy.deepcopy(source['config'])
         frozen_selection = copy.deepcopy(cfg.pop('selection'))
         cfg.pop('selection_sha256', None)
@@ -212,6 +216,26 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
 
     selection = frozen_selection if frozen_selection is not None else _selection_from_tasks(
         catalog, task_ids=task_ids, partition=partition, cfg=cfg)
+
+    key_settings = cfg.get("key_steps") or {}
+    if key_settings.get("replay_mode") == "relaxed":
+        source_selection = key_settings["inventory"].get("source_selection")
+        if not isinstance(source_selection, dict):
+            raise ValueError("Relaxed historical continuation lacks its frozen source task selection")
+        requested_ids = set(task_ids)
+        frozen_tasks = source_selection.get("tasks", {})
+        selected_tasks = {
+            key: value for key, value in frozen_tasks.items()
+            if value.get("instance_id") in requested_ids
+        }
+        if {x.get("instance_id") for x in selected_tasks.values()} != requested_ids:
+            raise ValueError("Requested tasks are outside the historical frozen selection")
+        selection = {
+            **source_selection,
+            "task_keys": sorted(selected_tasks),
+            "tasks": selected_tasks,
+            "rollout_ids": [],
+        }
 
     if not selection["task_keys"]:
 
