@@ -164,7 +164,7 @@ def run(root, run_id, eval_id, gold=False, incremental=False):
                     == cfg.get("benchmark", {}).get("backend", "swebench"))
     if current_wheelhouse and same_backend and not cfg["environment"].get("variables", {}).get("DYCON_SWEBENCH_FROZEN_ENVIRONMENT"):
         from runtime.wheelhouse import verify
-        verify(current_wheelhouse)
+        verify(current_wheelhouse, deep=False)
         cfg["environment"] = {**cfg.get("environment", {}), "wheelhouse": current_wheelhouse}
     cfg["selection"] = selection
     from benchmark_evaluation.harness import evaluate

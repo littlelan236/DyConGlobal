@@ -145,7 +145,9 @@ class ServingManager:
         self.output.mkdir(parents=True, exist_ok=True)
         capture_cfg = cfg.get("capture", {})
         raw_checkpoint_identity = None
-        if capture_cfg.get("logprobs", {}).get("enabled"):
+        from core.model_identity import model_identity_verification_enabled
+        if (capture_cfg.get("logprobs", {}).get("enabled")
+                and model_identity_verification_enabled(cfg)):
             from core.model_identity import describe
             raw_checkpoint_identity = describe(Path(cfg["model"]["path"]))
             if raw_checkpoint_identity["fingerprint"] != cfg["model"]["fingerprint"]:
@@ -259,7 +261,8 @@ class ServingManager:
                 ).start()
             env = dict(os.environ)
             env.pop("DYCON_GENERATION_ENTROPY", None)
-            if (cfg.get("key_steps") or {}).get("mode") == "source":
+            key_steps = cfg.get("key_steps") or {}
+            if key_steps.get("mode") == "source" and key_steps.get("record_entropy", True):
                 env["DYCON_GENERATION_ENTROPY"] = "1"
             raw_options = capture_cfg.get("logprobs", {})
             env.pop("DYCON_RAW_T1_ENABLED", None)
@@ -272,7 +275,9 @@ class ServingManager:
             env.pop("DYCON_PARALLEL_OPTIONS", None)
             env.pop("DYCON_PARALLEL_MODEL_FINGERPRINT", None)
             env['DYCON_REASONING_LOOP_OPTIONS'] = json.dumps(cfg.get('parallel', {}).get('reasoning_loop', {}))
-            if cfg.get('agent', {}).get('backend') == 'openhands':
+            loop_control = cfg.get('parallel', {}).get('reasoning_loop', {}).get('enabled', False)
+            request_control = cfg.get('agent', {}).get('backend') == 'openhands' or loop_control
+            if request_control:
                 env['DYCON_REQUEST_RECEIPT_ROOT'] = str(self.output / 'native-request-receipts')
                 from rollout.model import _reasoning_marker_ids
                 opening, closing = _reasoning_marker_ids(cfg['model']['path'], cfg['model']['fingerprint'])
@@ -299,8 +304,10 @@ class ServingManager:
                 if candidates:
                     env["PATH"] = str(candidates[0].parent) + os.pathsep + env.get("PATH", "")
             env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices(s["gpus"])
-            request_control = cfg.get('agent', {}).get('backend') == 'openhands'
             self.runtime['request_control_enabled'] = request_control
+            execution_run = os.environ.get('DYCON_EXECUTION_RUN')
+            self.runtime['request_owner_run_id'] = Path(execution_run).name if execution_run else self.run_id
+            env['DYCON_CANCEL_OWNER_RUN'] = self.runtime['request_owner_run_id']
             env["VLLM_PLUGINS"] = "dycon_capture" if capture_cfg.get("enabled") or request_control else ""
             if request_control and not capture_cfg.get('enabled'):
                 env['DYCON_REQUEST_CONTROL_ONLY'] = '1'

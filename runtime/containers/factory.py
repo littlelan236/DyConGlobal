@@ -200,8 +200,6 @@ class ContainerFactory:
                 from runtime.images.nas import NasImageStore
 
                 identity = NasImageStore(self.cfg, row["nas_image"]).identity()
-                if iid in self.images and self.images[iid]["image_id"] != identity["image_id"]:
-                    raise ValueError(f"NAS image identity changed for {iid}")
                 # Lock immutable OCI identities without loading the whole cohort.
                 self.images[iid] = identity
                 continue

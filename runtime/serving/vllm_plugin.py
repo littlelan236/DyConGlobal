@@ -723,8 +723,11 @@ class DyConCapturePlugin:
                     loop.update(final_output_tokens=len(generated),
                                 abort_completed=final.outputs[0].finish_reason == 'abort')
                 value = {'schema_version': 1, 'owner': owner, 'native_request_id': (native_state or {}).get('native_request_id'),
-                         'prompt_token_ids': list(final.prompt_token_ids or []), 'output_token_ids': list(generated),
                          'finish_reason': final.outputs[0].finish_reason, 'reasoning_loop': loop, 'finished_at': now()}
+                if owner.get('terminal_summary_only'):
+                    value.update(prompt_tokens=len(final.prompt_token_ids or []), output_tokens=len(generated))
+                else:
+                    value.update(prompt_token_ids=list(final.prompt_token_ids or []), output_token_ids=list(generated))
                 key = hash_json([owner.get('session_id'), owner.get('api_attempt_id')])
                 await self.failure_lane.run(write_json, self.request_receipt_root / (key + '.json'), value)
                 owner_published = True
@@ -739,7 +742,7 @@ class DyConCapturePlugin:
                 if loop is not None:
                     loop.update(final_output_tokens=len(generated),
                                 abort_completed=final.outputs[0].finish_reason == "abort")
-                    if loop["abort_completed"] and self.scoring is not None:
+                    if loop["abort_completed"] and self.scoring is not None and metadata.get("decision_id"):
                         self.scoring.mark_terminated(metadata, state["native_request_id"], loop)
                 generation_entropy = None
                 if os.environ.get("DYCON_GENERATION_ENTROPY") == "1":

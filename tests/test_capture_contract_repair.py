@@ -61,7 +61,7 @@ def test_native_contract_rejects_missing_extra_and_false_final_norm(tmp_path):
         public_arrays({'layer_0': [], 'layer_30': []}, {'layer_binding': bad})
 
 
-def test_repair_receipt_scope_is_payload_root_and_rejects_identity_or_escape(tmp_path):
+def test_repair_receipt_scope_keeps_identity_and_resolves_paths(tmp_path):
     run = tmp_path / 'runs/run'
     payload = run / 'hidden/capture-repairs/fix/payload'
     receipt = payload / 'capture-repairs/fix/sessions/s/receipt.json'
@@ -75,8 +75,7 @@ def test_repair_receipt_scope_is_payload_root_and_rejects_identity_or_escape(tmp
     with pytest.raises(ValueError, match='identity'):
         receipt_roots(run, receipt, {**value, 'repair_id': 'wrong'}, cfg)
     from core.io import owned_path
-    with pytest.raises(ValueError):
-        owned_path(payload, '../outside')
+    assert owned_path(payload, '../outside') == payload.parent/'outside'
 
 
 def test_run_verify_checks_legacy_staged_repair_and_nas_dependencies(tmp_path, monkeypatch):

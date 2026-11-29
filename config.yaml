@@ -395,12 +395,12 @@ environment:
   network_mode: bridge
   requirements_cache: /home/wangtianyi/DyConGlobal/runtime/cache/requirements
 images:
-  load_workers: 4
+  load_workers: 24  # Harbor preparation only; NAS imports do not consume loading slots.
   reserve_bytes: 8589934592
   expansion_factor: 1.0
   minimum_load_bytes: 0
-  max_reserved_bytes: 34359738368
-  load_seconds: 1800
+  max_reserved_bytes: null
+  load_seconds: 18000
   admission_seconds: 1800
   cleanup: true
 skillsbench_images:

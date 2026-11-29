@@ -203,11 +203,12 @@ class Agent(Strict):
 
 
 class Images(Strict):
-    load_workers: int = Field(gt=0, le=12)
+    # Harbor image preparation only; NAS imports do not use loading slots.
+    load_workers: int = Field(gt=0, le=24)
     reserve_bytes: int = Field(ge=0)
     expansion_factor: float = Field(ge=1)
     minimum_load_bytes: int = Field(ge=0)
-    max_reserved_bytes: int = Field(gt=0)
+    max_reserved_bytes: int | None = Field(default=None, gt=0)
     load_seconds: int = Field(gt=0)
     admission_seconds: int = Field(gt=0)
     cleanup: bool

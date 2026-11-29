@@ -192,7 +192,7 @@ def build(cfg, publication_id, extra_sources=(), download=False, download_plan=N
         return receipt
 
 
-def verify(path):
+def verify(path, *, deep=True):
     path = Path(path)
     manifest = read_json(path / 'manifest.json')
     expected = manifest.pop('manifest_sha256')
@@ -202,7 +202,8 @@ def verify(path):
     if names != set(manifest['wheels']):
         raise ValueError('Wheelhouse file selection changed')
     for name, record in manifest['wheels'].items():
-        if sha256(path / name) != record['sha256']:
+        wheel = path / name
+        if wheel.stat().st_size != record['size'] or (deep and sha256(wheel) != record['sha256']):
             raise ValueError(f'Wheelhouse content changed: {name}')
     return {'status': 'verified', 'path': str(path), 'wheel_count': len(names),
             'manifest_sha256': sha256(path / 'manifest.json')}

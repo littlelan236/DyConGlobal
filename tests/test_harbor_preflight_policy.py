@@ -160,6 +160,10 @@ def test_adapter_routes_all_checks_and_records_skip(cfg, monkeypatch, deep, benc
     for key in ("model_sha", "task_package_sha", "dependency_snapshot_sha", "worker_runtime_sha",
                 "oci_deep_verify", "environment_audit"):
         check = receipt["checks"][key]
+        if key == "oci_deep_verify":
+            assert check["status"] == "skipped"
+            assert check["reason"] == "Image import authentication removed"
+            continue
         assert check["status"] == ("verified" if deep else "skipped")
         if not deep:
             assert check["reason"] == SKIP_REASON
@@ -169,7 +173,7 @@ def test_adapter_routes_all_checks_and_records_skip(cfg, monkeypatch, deep, benc
 
 
 @pytest.mark.parametrize("deep", [True, False])
-def test_factory_routes_depth_even_for_existing_image(cfg, monkeypatch, deep):
+def test_factory_import_never_authenticates_image(cfg, monkeypatch, deep):
     import runtime.images.nas as nas
     calls = []
     class Store:
@@ -177,12 +181,13 @@ def test_factory_routes_depth_even_for_existing_image(cfg, monkeypatch, deep):
         def __init__(self, *args):
             pass
         def verify(self, **kw):
-            calls.append(("verify", kw["deep"]))
+            pytest.fail("Runtime image import called verify")
         def identity(self):
             return {}
     @contextlib.contextmanager
     def lease(store, **kw):
-        calls.append(("lease", kw["deep"]))
+        assert not kw
+        calls.append("lease")
         yield store.image_id
     monkeypatch.setattr(nas, "NasImageStore", Store)
     factory = HarborFactory.__new__(HarborFactory)
@@ -195,7 +200,7 @@ def test_factory_routes_depth_even_for_existing_image(cfg, monkeypatch, deep):
         images=SimpleNamespace(get=lambda tag: SimpleNamespace(id="sha256:image")))
     try:
         factory.lock_images([{"images": {"agent": "image"}}], deep=deep)
-        assert calls == [("verify", deep), ("lease", deep)]
+        assert calls == ["lease"]
     finally:
         factory.stack.close()
 

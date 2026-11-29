@@ -209,7 +209,6 @@ class WebArenaFactory:
             try:
                 for role, reference in refs.items():
                     image = NasImageStore(self.cfg, reference)
-                    image.verify(deep=True)
                     self._stack.enter_context(manager.lease(image))
                     self._images[role] = image
             except BaseException:

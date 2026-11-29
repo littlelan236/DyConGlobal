@@ -254,7 +254,9 @@ def test_shared_preflight_passes_depth_to_all_checks(cfg, monkeypatch, long_chec
     assert result['ready'] and not result['blockers']
     assert depths == [('model', long_checks), ('oci', long_checks), ('dependency', long_checks)]
     assert bool(audits) is long_checks
-    assert all(row['status'] == ('verified' if long_checks else 'skipped') for row in result['checks'].values())
+    assert result['checks']['oci_deep_verify']['status'] == 'skipped'
+    assert all(row['status'] == ('verified' if long_checks else 'skipped')
+               for key, row in result['checks'].items() if key != 'oci_deep_verify')
 
 
 def test_physical_attempt_still_checks_package_when_startup_checks_disabled(cfg, tmp_path):

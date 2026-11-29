@@ -203,7 +203,8 @@ class HarborAdapter(BackendAdapter):
                 verify_snapshot(cfg["execution_context"]["profile"]["dependency_snapshot"], deep=deep)
             with timed_check(checks, "worker_runtime_sha", enabled=deep):
                 verify_runtime((Path(cfg["project_root"]) / cfg["harbor"]["runtime_ref"]).parent, deep=deep)
-            with timed_check(checks, "oci_deep_verify", enabled=deep):
+            with timed_check(checks, "oci_deep_verify", enabled=False,
+                             reason="Image import authentication removed"):
                 context.factory.lock_images([t["instance"] for t in tasks.values()], deep=deep)
         except Exception as exc:
             blockers.append("Harbor startup validation failed: " + str(exc))

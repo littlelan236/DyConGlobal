@@ -94,6 +94,54 @@ def test_same_size_corruption_fails_hash_verification(tmp_path):
         descriptor_graph(blobs, root, deep=True)
 
 
+def test_archive_streams_actual_bytes_without_authentication(tmp_path, monkeypatch):
+    blobs, root, _, config, layer = make_graph(tmp_path)
+    store = NasImageStore.__new__(NasImageStore)
+    store.root = tmp_path
+    store.image_id = root["digest"]
+    store.record = {"manifest_size": root["size"], "config": config, "layers": [layer]}
+
+    def unexpected_hash(path):
+        pytest.fail("Normal image import must not hash OCI blobs")
+
+    monkeypatch.setattr("runtime.images.oci.sha256", unexpected_hash)
+    monkeypatch.setattr("runtime.images.oci.blob_path", unexpected_hash)
+    monkeypatch.setattr(store, "verify", lambda **kw: pytest.fail("Import called verify"))
+    (blobs / layer["digest"][7:]).write_bytes(b"truncated")
+    stream = io.BytesIO()
+    store.write_archive(stream)
+    stream.seek(0)
+    with tarfile.open(fileobj=stream) as archive:
+        assert archive.extractfile("blobs/sha256/" + layer["digest"][7:]).read() == b"truncated"
+
+
+def test_import_reads_manifest_without_authenticating_reference(tmp_path, monkeypatch):
+    from core.io import write_json
+
+    blobs, root, *_ = make_graph(tmp_path)
+    record = {"manifest_digest": root["digest"], "manifest_size": root["size"]}
+    write_json(tmp_path / "image.json", record)
+    reference = {"store": tmp_path.name, "manifest": "image.json",
+                 "manifest_sha256": "ignored", "image_id": "ignored"}
+    cfg = {"paths": {"nas_root": str(tmp_path.parent)}}
+    monkeypatch.setattr("core.io.sha256", lambda *a: pytest.fail("Import hashed manifest"))
+    store = NasImageStore(cfg, reference)
+    assert store.image_id == root["digest"]
+    assert store.blob("sha256:../external") == tmp_path / "blobs/sha256/../external"
+
+
+def test_import_walk_does_not_authenticate_schema_media_type_or_sizes(tmp_path, monkeypatch):
+    blobs, root, *_ = make_graph(tmp_path, indexed=False)
+    path = blobs / root["digest"][7:]
+    document = json.loads(path.read_bytes())
+    document.update(schemaVersion=1, mediaType="unverified")
+    document["config"]["size"] = -1
+    path.write_text(json.dumps(document))
+    monkeypatch.setattr("runtime.images.oci.sha256", lambda *a: pytest.fail("Import hashed a blob"))
+    monkeypatch.setattr("runtime.images.oci.blob_path", lambda *a: pytest.fail("Import authenticated a path"))
+    assert len(descriptor_graph(blobs, root, validate=False)) == 3
+
+
 def test_platform_selection_rejects_wrong_runtime(tmp_path):
     blobs, root, *_ = make_graph(tmp_path)
     with pytest.raises(ValueError, match="exactly one"):

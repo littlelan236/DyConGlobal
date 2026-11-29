@@ -51,7 +51,7 @@ K=0 的轨迹保留审计，不强行补点。全部 K=0 时不创建空 child r
 
 生成熵使用温度、penalty、grammar、top-k/top-p 等变换后的实际 sampler 分布，单位 nats。先对每个候选实际输出 token 取均值，再对 8 个候选等权平均。隐藏的尾部 stop token 不计入保留输出。greedy 分布熵为 0。只保存标量，不落盘词表向量，不消耗 RNG。
 
-先在完整 score 信号上找 adaptive 峰，再与共同可采集范围 U 相交得到 K。U 要求重放通过、8 个原响应/score/熵/native ledger 完整，没有 abort/loop 截断。随机组在 U 中均匀无放回选 K；熵组按全分支平均熵 top-K，同分取较早 step。方法重叠时共享物理 child，仍保留各方法逻辑成员关系。重复动作仍保留原分支多重性。
+先在完整 score 信号上找 adaptive 峰，再与共同可采集范围 U 相交得到 K。record_entropy: true 时，U 要求重放通过、8 个原响应/score/熵/native ledger 完整，没有 abort/loop 截断；输出 adaptive/random/entropy 三种等 K 选择。record_entropy: false 时不记录生成熵，U 仅检查重放、8 分支 score/response/native ledger，输出 adaptive/random 等 K 选择。两种模式均保留 raw T=1 token 概率证据。随机组在 U 中均匀无放回选 K；熵组按全分支平均熵 top-K，同分取较早 step。方法重叠时共享物理 child，仍保留各方法逻辑成员关系。重复动作仍保留原分支多重性。
 
 ## 纯重放与恢复
 
@@ -94,3 +94,21 @@ RL 端重新计算奖励：明确循环 -3、有效 unresolved -1、resolved 为
 实现阶段相关回归为 213 passed、2 skipped、3 failed；3 项失败在修改前源码中已复现。另完成真实 Qwen3.5-9B 的 8 分支熵记录验证、真实容器的前缀重放及篡改拒绝验证，以及 1000 组信号与原默认自适应实现的一致性对照。
 
 尚未完成真实母轨迹 A → scan → 三方法 child → harness → 189.84 训练的完整端到端试点。上述工程验证不等同于批量采集成功率、联网重放通过率或 RL 效果验收。
+
+## 历史 run 宽松续跑
+
+历史 run 没有保存重放动作日志或逐 step 环境边界。宽松模式从原始轨迹读取工具调用和观察，按顺序重新执行关键 step 之前的工具调用；返回码不同或重放中断时停止该 child，同返回码但输出内容不同时记录差异并继续。到达边界后恢复历史消息前缀，注入历史候选，然后走普通单路径 agent loop。该模式不声称恢复了原容器的精确状态。
+
+寻峰和等数量随机对照仍使用每一步全部历史分支的 estimator 分数。`branch_count` 是来源分支数；`continuation_branches` 是每个 GRPO 组实际续跑的分支数，默认 `5`，上限为来源分支数。少于来源数时按 `branch_sample_seed` 对原分支 ID 无放回抽样；同一历史 run 的所有 step 使用同一抽样，保证方法间配对。生成熵组不适用于未记录熵的旧 run。
+
+历史 run 位于另一台服务器时，先生成只读来源清单，并将被选历史轨迹放到两台服务器共同可读的 NAS 路径；分支 decision 和 native request 仍从原 run 的共享 token ledger 读取。通过正式命令导入和选点：
+
+```bash
+.venvs/runner/bin/dycon rl-dataset key-step-legacy-plan --manifest LEGACY_SOURCE_MANIFEST.json --output PLAN_DIR
+.venvs/runner/bin/dycon rl-dataset key-step-select --plan PLAN_DIR/plan.json --output SELECTION_DIR
+.venvs/runner/bin/dycon run create CONTINUATION_RUN --operation rollout --tasks-file SELECTION_DIR/tasks.json --key-step-config SELECTION_DIR/continuation.yaml
+.venvs/runner/bin/dycon run start CONTINUATION_RUN --detach
+.venvs/runner/bin/dycon run wait CONTINUATION_RUN
+```
+
+这个入口不启动 scan run；每个实际 child 自己重放到目标 step。来源容器网络为 `none` 时按 `local-only` 调度，否则使用 `unknown-external` 保守共享桶。回放收据记录重放动作数、返回码失败或观察差异，正常 observations 不重复写入产物。来源分支数、每组抽样分支数、抽样种子、选点方法和 child 的历史 request identity 都进入 selection inventory。

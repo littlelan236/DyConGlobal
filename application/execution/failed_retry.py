@@ -134,7 +134,17 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
                 and outcome.get('capture_status') == 'partial')
 
     def eligible(outcome):
-        return outcome.get('disposition') in {'failed', 'blocked'} or partial(outcome)
+        # Context-window errors are settled agent outcomes, but an explicit
+        # operator request may rerun them after increasing the context limit.
+        context_error = (outcome.get('disposition') == 'accepted'
+                         and outcome.get('exit_status') == 'ContextWindowExceededError'
+                         and 'ContextWindowExceededError' in exit_statuses)
+        # An operator-cancelled rollout is an interrupted sample and may be
+        # explicitly retried after the execution has been cleaned up.
+        cancelled = (outcome.get('exit_status') == 'Cancelled'
+                     and outcome.get('disposition') == 'interrupted'
+                     and 'Cancelled' in exit_statuses)
+        return outcome.get('disposition') in {'failed', 'blocked'} or partial(outcome) or context_error or cancelled
 
     expected_attempts = dict(expected_attempts or {})
     if not set(expected_attempts).issubset(set(sample_keys)):

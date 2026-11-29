@@ -56,9 +56,7 @@ class HarborFactory:
         try:
             for image in sorted({v for t in tasks for v in t["images"].values()}):
                 store = NasImageStore(self.cfg, refs[image])
-                # Verify the descriptor graph even when Docker already has the image.
-                store.verify(deep=deep)
-                self.stack.enter_context(self.leases.lease(store, deep=deep))
+                self.stack.enter_context(self.leases.lease(store))
                 tag = "dycon-harbor:" + hash_json(image)[:32]
                 self.client.api.tag(store.image_id, tag)
                 inspected = self.client.images.get(tag)
