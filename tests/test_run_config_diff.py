@@ -44,6 +44,16 @@ def test_compare_run_configs_reads_frozen_snapshots(cfg):
     assert report["right"]["resolved_config_sha256"] == sha256(right / "resolved-config.json")
 
 
+def test_frozen_clone_can_set_parallel_branch_count(cfg):
+    from core.io import read_json
+
+    source = make_source(cfg)
+    clone = create_run(cfg, "config-diff-branch-count", operation="rollout", from_run=source.name,
+                       clone_overrides=["parallel.branch_count=32"])
+    config = read_json(clone / "resolved-config.json")
+    assert config["parallel"]["branch_count"] == 32
+
+
 def test_cli_diff_config_json_markdown_and_output_no_overwrite(cfg, capsys):
     left = make_source(cfg)
     right = create_run(cfg, "config-diff-cli-right", operation="rollout", from_run=left.name,

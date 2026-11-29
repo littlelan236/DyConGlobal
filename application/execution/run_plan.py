@@ -119,7 +119,7 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
                    'generation.max_tokens', 'generation.thinking_token_budget',
                    'generation.require_reasoning_close',
                    'webarena.environment_pool_ref', 'webarena.browser_image_ref',
-                   'parallel.estimator_ref', 'environment.docker_host',
+                   'parallel.estimator_ref', 'parallel.branch_count', 'environment.docker_host',
                    'paths.artifact_roots', 'model.verify_identity'}
         if operation == 'harness':
             allowed = {'environment.wheelhouse', 'environment.variables',
