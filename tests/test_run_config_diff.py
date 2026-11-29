@@ -49,9 +49,10 @@ def test_frozen_clone_can_set_parallel_branch_count(cfg):
 
     source = make_source(cfg)
     clone = create_run(cfg, "config-diff-branch-count", operation="rollout", from_run=source.name,
-                       clone_overrides=["parallel.branch_count=32"])
+                       clone_overrides=["parallel.branch_count=32", "parallel.save_sites=[3]"])
     config = read_json(clone / "resolved-config.json")
     assert config["parallel"]["branch_count"] == 32
+    assert config["parallel"]["save_sites"] == [3]
 
 
 def test_cli_diff_config_json_markdown_and_output_no_overwrite(cfg, capsys):
