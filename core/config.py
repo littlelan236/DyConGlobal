@@ -284,7 +284,8 @@ class VLLMHidden(Strict):
     enable_chunked_prefill: bool = True
     enable_prefix_caching: bool = True
     moe_backend: Literal["auto", "triton"] = "auto"
-    capture_budget_bytes: int = Field(default=268435456, gt=0)
+    # None disables the native CPU/device capture storage limits.
+    capture_budget_bytes: int | None = Field(default=268435456, gt=0)
     fetch_bytes: int = Field(default=16777216, gt=0)
 
     @model_validator(mode="after")

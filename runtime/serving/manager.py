@@ -322,6 +322,9 @@ class ServingManager:
                 env["DYCON_CAPTURE_CACHE_POLICY"] = "safe_boundary"
                 env["DYCON_CAPTURE_STAGING_ROOT"] = str(self.capture_controller.export_root / "staging")
                 env["DYCON_CAPTURE_LAYERS"] = json.dumps(capture_cfg["layers"])
+                env["DYCON_CAPTURE_BUDGET_BYTES"] = json.dumps(
+                    cfg.get("hidden", {}).get("vllm", {}).get("capture_budget_bytes", 268435456)
+                )
                 from hidden.backends.vllm.online import build_capture_select
 
                 selector = build_capture_select(

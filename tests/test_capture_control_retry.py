@@ -323,3 +323,55 @@ def test_plugin_uses_sixteen_receipt_workers_concurrently(monkeypatch):
     finally:
         for lane in [plugin.wait_lane, plugin.receipt_lane, plugin.publish_lane, plugin.control_lane]:
             lane.close()
+
+
+@pytest.mark.parametrize("previous_result", [False, True])
+def test_interrupted_retry_skips_capture_recovery_preserving_source(cfg, monkeypatch, previous_result):
+    from application.execution.failed_retry import worker_failure_authorization
+    cfg = configure(cfg)
+    run, loaded = prepare(cfg)
+    factory, _, _, _ = fake_runtime(monkeypatch, ['ValueError'])
+    old = next(iter(run_manifest(cfg, run.name, resume=True, factory=factory).values()))
+    item = loaded['work_items']['items'][0]
+    work = run / 'rollout/tasks' / item['instance_id'] / 'repetitions' / item['repetition_id']
+    out = work / 'attempts' / old['attempt_id']
+    if previous_result:
+        import shutil
+        fresh = out.with_name('rep-000-attempt-001')
+        fresh.mkdir()
+        for name in ['attempt-context.json', 'attempt-started.json']:
+            shutil.copyfile(out / name, fresh / name)
+        out = fresh
+        old = {**old, 'attempt_id': out.name}
+        for name in ['attempt-context.json', 'attempt-started.json']:
+            path = out / name
+            data = read_json(path)
+            data['attempt_id'] = out.name
+            write_json(path, data)
+    else:
+        (work / 'result.json').unlink()
+    (out / 'attempt.json').unlink(missing_ok=True)
+    write_json(run / 'progress.json', {'samples': {item['sample_key']: {**old, 'exit_status': 'Running'}}})
+    raw = out / 'raw.traj.json'
+    write_json(raw, {'info': {}, 'messages': []})
+    original = raw.read_bytes()
+    receipt = request(cfg, run, exit_statuses=['WorkerFailure', 'ValueError'], retry_interrupted=True)
+    assert receipt['sample_count'] == 1
+    auth = worker_failure_authorization(retry_index(run), item['sample_key'])
+    assert auth['outcome']['interrupted_attempt_id'] == old['attempt_id']
+    assert len(auth['incomplete_attempts']) == 1
+    monkeypatch.setattr('rollout.runner._recover_attempt', lambda *a, **k: pytest.fail('must skip old capture recovery'))
+    factory, calls, _, _ = fake_runtime(monkeypatch, ['Submitted'])
+    new = next(iter(run_manifest(cfg, run.name, resume=True, factory=factory).values()))
+    assert len(calls) == 1
+    assert new['exit_status'] == 'Submitted'
+    assert new['attempt_id'] != old['attempt_id']
+    assert new['effective_seed'] == old['effective_seed']
+    assert raw.read_bytes() == original
+
+
+def test_interrupted_retry_requires_explicit_worker_failure(cfg):
+    cfg = configure(cfg)
+    run, _ = prepare(cfg)
+    with pytest.raises(ValueError, match='WorkerFailure'):
+        request(cfg, run, retry_interrupted=True)

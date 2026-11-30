@@ -430,8 +430,8 @@ class DyConCapturePlugin:
             "layers": self.layers,
             "dtype": "float32",
             "select": SelectSpec(**spec).to_wire() if "phase" not in spec else spec,
-            "budget_bytes": int(os.environ.get("DYCON_CAPTURE_BUDGET_BYTES", "268435456")),
-            "device_budget_bytes": int(os.environ.get("DYCON_CAPTURE_BUDGET_BYTES", "268435456")),
+            "budget_bytes": json.loads(os.environ.get("DYCON_CAPTURE_BUDGET_BYTES", "268435456")),
+            "device_budget_bytes": json.loads(os.environ.get("DYCON_CAPTURE_BUDGET_BYTES", "268435456")),
         }
         await engine_client.collective_rpc("configure_capture_execution")
         results = await engine_client.collective_rpc(
