@@ -17,6 +17,7 @@ from enrichment.online_trace import finalize_token_events
 from hidden.artifacts import read_arrays, read_branch_index
 from hidden.backends.vllm.online import capture_request_metadata
 from rollout.parallel import ParallelReasoningCoordinator, active
+from rollout.decision.coordinator import _candidate_error_detail
 from runtime.serving.capture import OnlineCaptureController
 from runtime.serving.parallel import ScoringBroker, artifact_contract
 
@@ -75,6 +76,16 @@ class BrokerClient:
         if action == "results":
             return self.broker.results(payload["decision_id"], payload["timeout"])
         return self.broker.release(payload["decision_id"])
+
+
+def test_candidate_http_error_detail_keeps_bounded_response_body():
+    response = SimpleNamespace(status_code=400, text="{\"error\": \"queue full\"}")
+    error = __import__("requests").HTTPError("400 Client Error", response=response)
+    detail = _candidate_error_detail(error)
+    assert detail["type"] == "HTTPError"
+    assert detail["http_status"] == 400
+    assert detail["http_body"] == response.text
+    assert len(detail["message"]) <= 512
 
 
 def test_loop_terminal_result_survives_late_predictor_and_release(tmp_path, monkeypatch):

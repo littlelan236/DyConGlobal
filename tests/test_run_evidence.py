@@ -1,5 +1,6 @@
 """Task-only Catalog and isolated run evidence, including migration boundaries."""
 import copy
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -78,6 +79,36 @@ def test_invalid_evaluation_and_failed_transaction_leave_run_unchanged(cfg):
         with evidence.transaction() as data:
             data['rollouts'][rid]['resolved'] = True
     assert evidence.path.read_bytes() == original
+
+
+def test_evidence_transaction_writes_stage_timings(cfg):
+    root = Path(cfg['project_root'])
+    evidence = RunEvidence(root, 'timing-test')
+    with evidence.transaction():
+        pass
+    records = [json.loads(line) for line in (root / 'state/evidence-timings.jsonl').read_text().splitlines()]
+    record = next(row for row in reversed(records)
+                  if row['run_id'] == 'timing-test' and row['event'] == 'catalog_transaction')
+    assert record['lock_wait_seconds'] >= 0
+    assert record['lock_held_seconds'] >= 0
+    assert record['read_validate_seconds'] >= 0
+    assert record['write_validate_seconds'] >= 0
+    assert record['outcome'] == 'unchanged'
+
+
+def test_evidence_read_and_transaction_do_not_authenticate_artifact_paths(cfg, monkeypatch):
+    root = Path(cfg['project_root'])
+    import_fixture(cfg)
+    evidence = RunEvidence(root, 'source')
+
+    def unexpected_path_check(*args):
+        pytest.fail('Catalog read/transaction authenticated an artifact path')
+
+    monkeypatch.setattr('application.execution.evidence.owned_path', unexpected_path_check)
+    original = evidence.read()
+    with evidence.transaction() as data:
+        assert data == original
+    assert evidence.read() == original
 
 
 def test_migration_retains_only_explicit_run_and_is_repeatable(cfg):

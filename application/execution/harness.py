@@ -11,8 +11,13 @@ from core.io import hash_json, identifier, read_json, write_json
 from .run_plan import load_plan
 
 
-def prepare(root, run_id, rollout_ids=(), source_run=None, incremental=False):
+def prepare(root, run_id, rollout_ids=(), source_run=None, incremental=False, gold=False):
     loaded = load_plan(root, run_id)
+    if gold:
+        if rollout_ids or source_run or incremental:
+            raise ValueError('Task gold preparation cannot select rollout subjects')
+        from benchmark_evaluation.hero import prepare as prepare_gold
+        return prepare_gold(loaded)
     if loaded['config'].get('benchmark', {}).get('backend') == 'webarena_verified':
         from application.execution.webarena_harness import prepare as prepare_webarena
         return prepare_webarena(root, run_id, rollout_ids, source_run, incremental)
@@ -40,6 +45,24 @@ def prepare(root, run_id, rollout_ids=(), source_run=None, incremental=False):
         return {"run_id": run_id, "rollout_count": len(frozen["rollout_ids"]), "selection": str(target)}
     run_catalog = RunEvidence(root, source_run)
     run_data = run_catalog.read()
+    if source_run != run_id:
+        import copy
+        run_data = copy.deepcopy(run_data)
+        for key, destination in loaded["config"]["selection"]["tasks"].items():
+            if key not in run_data["tasks"]:
+                continue
+            source = run_data["tasks"][key]
+            def benchmark_payload(row):
+                value = copy.deepcopy(row)
+                instance = value.get("instance", {})
+                instance.pop("environment_overrides", None)
+                instance.pop("nas_image", None)
+                return value
+            # Partition/catalog administration may differ, but the full source
+            # instance (patches, base, required IDs) must remain byte-equivalent.
+            if benchmark_payload(source).get("instance") != benchmark_payload(destination).get("instance"):
+                raise ValueError("Source/destination benchmark payload changed: " + key)
+            run_data["tasks"][key] = destination
     if incremental:
         frozen = read_json(target) if target.exists() else {"rollout_ids": [], "rollouts": {}}
         previously_graded = set()
@@ -58,7 +81,17 @@ def prepare(root, run_id, rollout_ids=(), source_run=None, incremental=False):
                      and row.get("evaluation_status") not in {"completed", "running"}
                      and rid not in previously_graded
                      and not row.get("provenance", {}).get("quarantined")}
-        requested = sorted(existing | set(candidates))
+        if rollout_ids:
+            explicit = set(rollout_ids)
+            unknown = explicit - set(run_data["rollouts"])
+            if unknown:
+                raise ValueError(f"Unknown rollout IDs: {sorted(unknown)}")
+            # Explicit incremental requests add only never-evaluated subjects.
+            # Do not carry Review or any existing frozen selection into the batch.
+            requested = sorted(rid for rid in explicit & set(candidates)
+                               if run_data["rollouts"][rid].get("evaluation_status", "not_run") == "not_run")
+        else:
+            requested = sorted(existing | set(candidates))
         selected = {rid: run_data["rollouts"].get(rid, frozen["rollouts"].get(rid)) for rid in requested}
         selected = {rid: row for rid, row in selected.items() if row is not None}
         if not selected:
@@ -116,6 +149,9 @@ def prepare(root, run_id, rollout_ids=(), source_run=None, incremental=False):
 
 def run(root, run_id, eval_id, gold=False, incremental=False):
     loaded = load_plan(root, run_id)
+    if loaded['config'].get('benchmark', {}).get('backend') == 'hero640':
+        from benchmark_evaluation.hero import evaluate
+        return evaluate(loaded['config'], loaded['run'], identifier(eval_id), gold, incremental)
     if loaded['config'].get('benchmark', {}).get('backend') == 'webarena_verified':
         from application.execution.webarena_harness import run as run_webarena
         return run_webarena(root, run_id, eval_id, gold, incremental)
@@ -134,9 +170,10 @@ def run(root, run_id, eval_id, gold=False, incremental=False):
     current_wheelhouse = current_config["environment"].get("wheelhouse")
     same_backend = (current_config.get("benchmark", {}).get("backend", "swebench")
                     == cfg.get("benchmark", {}).get("backend", "swebench"))
-    if current_wheelhouse and same_backend and not loaded["plan"].get("online_contract"):
+    if (current_wheelhouse and same_backend and not loaded["plan"].get("online_contract")
+            and not cfg["environment"].get("variables", {}).get("DYCON_SWEBENCH_FROZEN_ENVIRONMENT")):
         from runtime.wheelhouse import verify
-        verify(current_wheelhouse)
+        verify(current_wheelhouse, deep=False)
         cfg["environment"] = {**cfg.get("environment", {}), "wheelhouse": current_wheelhouse}
     if not loaded["plan"].get("online_contract"):
         cfg.get("execution", {}).pop("online_rl_failure_policy", None)

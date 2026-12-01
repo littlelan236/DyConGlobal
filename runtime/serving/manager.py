@@ -40,10 +40,10 @@ class ServingManager:
     def build_args(self, serving_python, host, port):
         cfg, s = self.cfg, self.cfg["serving"]
         if cfg.get("parallel", {}).get("enabled") and cfg["parallel"]["branch_count"] > 1:
-            from runtime.serving.parallel import artifact_contract
+            from runtime.serving.parallel import scoring_contract
 
             opts = cfg["parallel"]
-            artifact_contract(opts["estimator_ref"], opts["estimator_sha256"], cfg["model"]["fingerprint"])
+            scoring_contract(opts, cfg["model"]["fingerprint"])
         cap = cfg.get("capture", {})
         args = [
             serving_python,
@@ -91,7 +91,7 @@ class ServingManager:
             from runtime.steering.easysteer.payload import steering_payload
 
             algorithms.update(v["algorithm"] for v in steering_payload(cfg)["vectors"])
-        if cap.get("enabled"):
+        if cap.get("enabled") and cap.get("hidden_states_enabled", True):
             algorithms.add("direct")
             sizes = sorted(
                 {n for n in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024] if n <= s["max_num_seqs"]}
@@ -136,10 +136,10 @@ class ServingManager:
         self.startup_timing["preparation_started_at"] = now()
         cfg, s = self.cfg, self.cfg["serving"]
         if cfg.get("parallel", {}).get("enabled") and cfg["parallel"]["branch_count"] > 1:
-            from runtime.serving.parallel import artifact_contract
+            from runtime.serving.parallel import scoring_contract
 
             options = cfg["parallel"]
-            artifact_contract(options["estimator_ref"], options["estimator_sha256"], cfg["model"]["fingerprint"])
+            scoring_contract(options, cfg["model"]["fingerprint"])
         # ``resolve`` canonicalizes ordinary paths, which would turn a venv's
         # python symlink into the shared interpreter.  Managed serving must use
         # the pinned EasySteer venv, so retain the authoritative raw path.
@@ -160,7 +160,9 @@ class ServingManager:
                 raise ValueError("serving LoRA base/rank differs from frozen deployment")
             if cfg.get("steering", {}).get("enabled") or s["management"] != "managed":
                 raise ValueError("online LoRA serving requires managed unsteered deployment")
-        if capture_cfg.get("logprobs", {}).get("enabled"):
+        from core.model_identity import model_identity_verification_enabled
+        if (capture_cfg.get("logprobs", {}).get("enabled")
+                and model_identity_verification_enabled(cfg)):
             from core.model_identity import describe
             raw_checkpoint_identity = describe(Path(cfg["model"]["path"]))
             if raw_checkpoint_identity["fingerprint"] != cfg["model"]["fingerprint"]:
@@ -178,7 +180,7 @@ class ServingManager:
                 check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 check.bind((endpoint.hostname, port))
             root = Path(cfg["project_root"])
-            if capture_cfg.get("enabled"):
+            if capture_cfg.get("enabled") and capture_cfg.get("hidden_states_enabled", True):
                 model_config = json.loads((Path(cfg["model"]["path"]) / "config.json").read_text())
                 architectures = model_config.get("architectures", [])
                 is_qwen_gdn = model_config.get("model_type") in {
@@ -215,7 +217,7 @@ class ServingManager:
                 self.capture_server = self.capture_owner.capture_server
                 self.capture_token_inventory = self.capture_owner.capture_token_inventory
             elif capture_cfg.get("enabled"):
-                if not capture_cfg.get("layers"):
+                if capture_cfg.get("hidden_states_enabled", True) and not capture_cfg.get("layers"):
                     raise ValueError("Online capture requires capture.layers to be configured")
                 inventory_code = (
                     "import json,sys; from transformers import AutoTokenizer; "
@@ -242,8 +244,7 @@ class ServingManager:
                 )
                 parallel = cfg.get("parallel", {})
                 if parallel.get("enabled") and parallel["branch_count"] > 1:
-                    contract = artifact_contract(parallel["estimator_ref"], parallel["estimator_sha256"],
-                                                 cfg["model"]["fingerprint"])
+                    contract = scoring_contract(parallel, cfg["model"]["fingerprint"])
                     expected = contract.get("tokenizer_fingerprint")
                     if expected is not None and expected != self.capture_token_inventory["tokenizer_fingerprint"]:
                         raise ValueError("Parallel estimator tokenizer fingerprint mismatch")
@@ -274,6 +275,11 @@ class ServingManager:
                     capture_cfg.get("control_port", 0),
                 ).start()
             env = dict(os.environ)
+            env.pop("DYCON_GENERATION_ENTROPY", None)
+            env["DYCON_CAPTURE_HIDDEN_STATES"] = "1" if capture_cfg.get("hidden_states_enabled", True) else "0"
+            key_steps = cfg.get("key_steps") or {}
+            if key_steps.get("mode") == "source" and key_steps.get("record_entropy", True):
+                env["DYCON_GENERATION_ENTROPY"] = "1"
             raw_options = capture_cfg.get("logprobs", {})
             env.pop("DYCON_RAW_T1_ENABLED", None)
             env.pop("DYCON_RAW_T1_OPTIONS", None)
@@ -285,17 +291,19 @@ class ServingManager:
             env.pop("DYCON_PARALLEL_OPTIONS", None)
             env.pop("DYCON_PARALLEL_MODEL_FINGERPRINT", None)
             env['DYCON_REASONING_LOOP_OPTIONS'] = json.dumps(cfg.get('parallel', {}).get('reasoning_loop', {}))
-            if cfg.get('agent', {}).get('backend') == 'openhands':
+            loop_control = cfg.get('parallel', {}).get('reasoning_loop', {}).get('enabled', False)
+            request_control = cfg.get('agent', {}).get('backend') == 'openhands' or loop_control
+            if request_control:
                 env['DYCON_REQUEST_RECEIPT_ROOT'] = str(self.output / 'native-request-receipts')
                 from rollout.model import _reasoning_marker_ids
                 opening, closing = _reasoning_marker_ids(cfg['model']['path'], cfg['model']['fingerprint'])
                 env['DYCON_CAPTURE_OPEN_IDS'] = json.dumps([opening])
                 env['DYCON_CAPTURE_CLOSE_IDS'] = json.dumps([closing])
             if cfg.get("parallel", {}).get("enabled") and cfg["parallel"]["branch_count"] > 1:
-                from runtime.serving.parallel import artifact_contract
+                from runtime.serving.parallel import scoring_contract
 
                 opts = cfg["parallel"]
-                artifact_contract(opts["estimator_ref"], opts["estimator_sha256"], cfg["model"]["fingerprint"])
+                scoring_contract(opts, cfg["model"]["fingerprint"])
                 env["DYCON_PARALLEL_OPTIONS"] = json.dumps(opts)
                 env["DYCON_PARALLEL_MODEL_FINGERPRINT"] = cfg["model"]["fingerprint"]
             # Both native FULL graphs and online capture compile CUDA graphs
@@ -312,8 +320,10 @@ class ServingManager:
                 if candidates:
                     env["PATH"] = str(candidates[0].parent) + os.pathsep + env.get("PATH", "")
             env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices(s["gpus"])
-            request_control = cfg.get('agent', {}).get('backend') == 'openhands'
             self.runtime['request_control_enabled'] = request_control
+            execution_run = os.environ.get('DYCON_EXECUTION_RUN')
+            self.runtime['request_owner_run_id'] = Path(execution_run).name if execution_run else self.run_id
+            env['DYCON_CANCEL_OWNER_RUN'] = self.runtime['request_owner_run_id']
             env["VLLM_PLUGINS"] = "dycon_capture" if capture_cfg.get("enabled") or request_control else ""
             if request_control and not capture_cfg.get('enabled'):
                 env['DYCON_REQUEST_CONTROL_ONLY'] = '1'
@@ -328,6 +338,9 @@ class ServingManager:
                 env["DYCON_CAPTURE_CACHE_POLICY"] = "safe_boundary"
                 env["DYCON_CAPTURE_STAGING_ROOT"] = str(self.capture_controller.export_root / "staging")
                 env["DYCON_CAPTURE_LAYERS"] = json.dumps(capture_cfg["layers"])
+                env["DYCON_CAPTURE_BUDGET_BYTES"] = json.dumps(
+                    cfg.get("hidden", {}).get("vllm", {}).get("capture_budget_bytes", 268435456)
+                )
                 from hidden.backends.vllm.online import build_capture_select
 
                 selector = build_capture_select(
@@ -385,6 +398,8 @@ class ServingManager:
                     "runtime_sha256": sha256(root / "vendor/easysteer-runtime.json"),
                     "capture": {
                         "enabled": bool(capture_cfg.get("enabled")),
+                        "hidden_states_enabled": bool(capture_cfg.get("enabled") and capture_cfg.get("hidden_states_enabled", True)),
+                        "logprobs_enabled": bool(raw_options.get("enabled")),
                         "control_url": self.capture_server.base_url if self.capture_server else None,
                         "graph_mode": capture_cfg.get("graph_mode", "FULL"),
                         "cache_policy": capture_cfg.get("prefix_cache_policy", "safe_boundary"),

@@ -15,6 +15,18 @@ def main(argv=None):
     parser.add_argument("--set", action="append", default=[])
     parser.add_argument("--run-id", dest="analysis_run_id", help="Bind an analysis command to a frozen run")
     sub = parser.add_subparsers(dest="command", required=True)
+    hero = sub.add_parser('hero', help='Published HERO native SWE benchmark integration')
+    hero_sub = hero.add_subparsers(dest='hero_command', required=True)
+    q = hero_sub.add_parser('runtime-prepare')
+    q.add_argument('--gym-archive', type=Path, required=True)
+    q.add_argument('--multi-archive', type=Path, required=True)
+    q.add_argument('--dependencies', type=Path, required=True)
+    q = hero_sub.add_parser('import')
+    q.add_argument('--source', type=Path, required=True)
+    q.add_argument('--revision', required=True)
+    q.add_argument('--runtime-root', type=Path, required=True)
+    q = hero_sub.add_parser('images-recover', help='Clean images orphaned by a stopped HERO run post-load failure')
+    q.add_argument('run_id')
     from steering.cli import register as register_steering
     register_steering(sub)
     from RL.cli import register as register_lora
@@ -46,6 +58,10 @@ def main(argv=None):
     hb.add_argument("profile_id")
     hb.add_argument("--dependency-snapshot", type=Path, required=True)
     hb.add_argument("--bridge-address", default="127.0.0.1")
+    hb = hb_sub.add_parser("qualify", help="Qualify OpenHands request roles from actual frozen Terminal-Bench tool/result evidence")
+    hb.add_argument("run_id")
+    hb.add_argument("--profile-id", required=True)
+    hb.add_argument("--profile-ref", type=Path)
     hb = hb_sub.add_parser("preflight", help="Run real ACP/tool/network/cleanup checks without a model request")
     hb.add_argument("run_id")
     hb = hb_sub.add_parser("controls", help="Run immutable official oracle/nop or exact fresh-replay controls")
@@ -192,8 +208,14 @@ def main(argv=None):
     sw.add_argument("--output", type=Path, required=True)
     sw.add_argument("--apply", action="store_true")
     sw = sw_sub.add_parser("catalog-list", help="Summarize or export SWE catalog tasks by official group")
-    sw.add_argument("--group", choices=["verified", "dev", "nonverified"])
+    sw.add_argument("--group", choices=["verified", "dev", "nonverified", "dev-gold-patch-failed", "verified-gold-patch-failed", "nonverified-gold-patch-failed"])
     sw.add_argument("--output", type=Path)
+
+    sw = sw_sub.add_parser("images-repair", help="Publish frozen SWE task ownership or system-package image repairs")
+    sw.add_argument("run_id")
+    sw.add_argument("publication_id")
+    sw.add_argument("--task-id", action="append", required=True)
+    sw.add_argument("--kind", choices=["ownership", "graphics", "gettext"], required=True)
 
     sw = sw_sub.add_parser("images-pull", help="Resume pinned official Verified/dev missing images to NAS")
     sw.add_argument("store_id")
@@ -246,9 +268,10 @@ def main(argv=None):
     q.add_argument("--task-id", action="append", default=[])
     q.add_argument("--partition")
     q.add_argument("--repeat-count", type=int, default=1)
-    q.add_argument("--from-run", help="Clone frozen rollout configuration and full task selection")
+    q.add_argument("--from-run", help="Clone frozen rollout or harness configuration and task selection")
     q.add_argument("--reverse-task-order", action="store_true",
                    help="Reverse the source task order in a frozen run clone")
+    q.add_argument("--key-step-config", type=Path, help="Run-local B=8 source or pure-replay continuation configuration")
     q.add_argument("--parallel-config", type=Path,
                    help="Freeze a run-local consensus/entropy policy YAML; never edits root config")
     q = run_sub.add_parser("show")
@@ -301,6 +324,10 @@ def main(argv=None):
     q.add_argument("--exit-status", action="append", default=[])
     q.add_argument("--accepted-capture-partial", action="store_true",
                    help="Also retry accepted samples with partial capture; union with --exit-status")
+    q.add_argument("--retry-accepted", action="store_true",
+                   help="Allow explicitly selected accepted results with matching --expect-attempt")
+    q.add_argument("--retry-interrupted", action="store_true",
+                   help="With WorkerFailure selection, requeue stopped incomplete attempts without capture recovery")
     q.add_argument("--task-id", action="append", default=[])
     q.add_argument("--reason", required=True)
     q.add_argument("--sample-key", action="append", default=[], help="Restrict retry to exact task/repetition sample keys")
@@ -339,6 +366,7 @@ def main(argv=None):
     harness_sub = harness.add_subparsers(dest="harness_command", required=True)
     q = harness_sub.add_parser("prepare")
     q.add_argument("run_id")
+    q.add_argument('--gold', action='store_true', help='Prepare task-based HERO gold replay without rollouts')
     q.add_argument("--rollout-id", action="append", default=[])
     q.add_argument("--source-run")
     q.add_argument("--incremental", action="store_true", help="Add newly submitted trajectories while preserving prior harness results")
@@ -349,6 +377,12 @@ def main(argv=None):
     q.add_argument("--incremental", action="store_true", help="Evaluate newly submitted trajectories and retain prior evaluations")
     q = harness_sub.add_parser("status")
     q.add_argument("run_id")
+    q = harness_sub.add_parser("acceptance", help="Write complete task and cleanup ledger independently of audit completeness")
+    q.add_argument("run_id")
+    q.add_argument("--output", type=Path, required=True)
+    q.add_argument("--audit-dir", type=Path)
+    q = harness_sub.add_parser("repair-suite", help="Execute a frozen SWE repair validation plan without status polling")
+    q.add_argument("--plan", type=Path, required=True)
     q = harness_sub.add_parser("audit", help="Write an immutable SWE-bench validity sidecar without rerunning tests")
     q.add_argument("run_id")
     q.add_argument("--output", type=Path, required=True)
@@ -418,6 +452,7 @@ def main(argv=None):
     p.add_argument("publication_id")
     p.add_argument("--source", action="append", default=[], type=Path)
     p.add_argument("--download-build-tools", action="store_true")
+    p.add_argument("--download-plan", type=Path, help="Exact PyPI release JSON plan; verifies published wheel digests")
     p = wheelhouse_sub.add_parser("verify")
     p.add_argument("path", type=Path)
     sub.add_parser("capture-recover").add_argument("run_id")
@@ -471,7 +506,11 @@ def main(argv=None):
     p.add_argument("--parent-attempt-id")
     p.add_argument("--parent-receipt-sha256")
     for cmd in ["tasks-import", "rollouts-import", "evaluations-import"]:
-        sub.add_parser(cmd).add_argument("list")
+        task_parser = sub.add_parser(cmd)
+        task_parser.add_argument("list")
+        if cmd == "tasks-import":
+            task_parser.add_argument("--refresh-environment", action="store_true",
+                                     help="Update only image/runtime metadata for matching registered tasks")
     sub.add_parser("model-register").add_argument("checkpoint")
     wav_images = sub.add_parser("webarena-images", help="Freeze selected Verified tasks and cache shared site images in NAS")
     wav_images.add_argument("action", choices=["plan", "prepare", "build-wikipedia", "status", "verify"])
@@ -610,6 +649,12 @@ def main(argv=None):
     p.add_argument("--target", required=True, choices=[
         "submission_remaining_reasoning_tokens_log1p", "submission_remaining_reasoning_tokens_linear",
         "submission_remaining_steps_log1p", "submission_remaining_steps_linear"])
+    p = sub.add_parser("difficulty-plot-consensus-spread", help="Plot mean branch-score disagreement across consensus trajectories")
+    p.add_argument("run_id")
+    p.add_argument("plot_id")
+    p.add_argument("--rollout-id", action="append", default=[])
+    p.add_argument("--task-id")
+    p.add_argument("--bins", type=int, default=101)
     p = sub.add_parser("difficulty-plot-parallel", help="Plot stored branch scores on a finalized trajectory")
     p.add_argument("run_id")
     p.add_argument("plot_id", nargs="?")
@@ -635,6 +680,15 @@ def main(argv=None):
     p.add_argument("--bootstrap-samples", type=int, default=2000)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--skip-unavailable", action="store_true")
+    p = sub.add_parser("difficulty-evaluate-consensus-length", help="Compare completion length and score inside each winning consensus group")
+    p.add_argument("run_id")
+    p.add_argument("evaluation_id")
+    p.add_argument("--rollout-id", action="append", default=[])
+    p.add_argument("--bootstrap-samples", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=42)
+    p = sub.add_parser("difficulty-plot-consensus-length", help="Plot length/estimator rank alignment and token-excess ECDF")
+    p.add_argument("plot_id")
+    p.add_argument("--evaluation-id", action="append", default=[], required=True)
     p = sub.add_parser("difficulty-ridge-holdout", help="Dataset Ridge search with outer task holdout and full test evaluation")
     p.add_argument("evaluation_id")
     p.add_argument("--workflow-config", required=True)
@@ -740,6 +794,10 @@ def main(argv=None):
             parser.error("--attempt-id requires --task-id")
     if a.command == "difficulty-evaluate-parallel" and a.attempt_id and not a.task_id:
         parser.error("--attempt-id requires --task-id")
+    if a.command == "difficulty-evaluate-consensus-length" and (a.set or a.analysis_run_id):
+        parser.error("Consensus length uses the explicit source run; do not pass --set or --run-id")
+    if a.command == "difficulty-plot-consensus-length" and (a.set or a.analysis_run_id):
+        parser.error("Consensus plots use existing evaluation artifacts; do not pass --set or --run-id")
     if a.command == "run" and a.run_command != "create" and a.set:
         parser.error("run status/resume/reconcile accepts only the frozen run plan; use run create for overrides")
     if a.command == "run" and a.run_command == "create":
@@ -913,6 +971,18 @@ def main(argv=None):
         if not result["complete"]:
             raise SystemExit(3)
         return
+    if a.command == "harness" and a.harness_command == "acceptance":
+        from benchmark_evaluation.swebench_acceptance import collect
+        result = collect(Path(a.config).resolve().parent, a.run_id, a.output, audit_dir=a.audit_dir)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if a.command == "harness" and a.harness_command == "repair-suite":
+        if a.set or a.analysis_run_id:
+            parser.error("repair-suite reads the explicit plan and source frozen run")
+        from benchmark_evaluation.swebench_repair_suite import run
+        result = run(Path(a.config).resolve().parent, a.plan)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
     if a.command == "harness" and a.harness_command == "metadata-prefetch":
         if a.analysis_run_id or a.set:
             parser.error("metadata-prefetch reads root config.yaml without run overrides")
@@ -974,7 +1044,7 @@ def main(argv=None):
                     or (a.command in run_commands and not (
                         a.command == "artifact" and getattr(a, "scope", "run") != "run"))
                     or (a.command == "webarena" and a.webarena_command == "preflight")
-                    or (a.command == "harbor" and a.harbor_command in {"preflight", "controls", "controls-audit"})
+                    or (a.command == "harbor" and a.harbor_command in {"preflight", "controls", "controls-audit", "qualify"})
                     or a.analysis_run_id is not None
                     or (a.command in {"enrich", "token-trace", "trajectory-token-audit", "hidden", "dataset-index", "token-join"} and explicit_run is not None))
     rl_cancel = (a.command == "run" and a.run_command == "cancel"
@@ -1014,6 +1084,11 @@ def main(argv=None):
         elif a.harbor_command == "profile":
             from runtime.backends.harbor.operations import create_profile
             result = create_profile(cfg, a.profile_id, a.dependency_snapshot, a.bridge_address)
+        elif a.harbor_command == "qualify":
+            from runtime.agents.qualification import qualify_profile
+            if cfg["execution_context"]["benchmark"] != "terminalbench_2_1":
+                raise ValueError("harbor qualify requires a frozen Terminal-Bench run")
+            result = qualify_profile(cfg["project_root"], a.run_id, a.profile_id, a.profile_ref)
         elif a.harbor_command == "preflight":
             from runtime.backends.harbor.operations import preflight
             result = preflight(cfg["project_root"], a.run_id)
@@ -1263,7 +1338,7 @@ def main(argv=None):
         if a.analysis_run_id or a.set:
             parser.error("wheelhouse reads root config.yaml; use explicit sources, not run overrides")
         from runtime.wheelhouse import build, verify
-        result = (build(cfg, a.publication_id, a.source, a.download_build_tools)
+        result = (build(cfg, a.publication_id, a.source, a.download_build_tools, a.download_plan)
                   if a.wheelhouse_command == "build" else verify(a.path))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
@@ -1335,17 +1410,35 @@ def main(argv=None):
         from application.execution.status import run_status
 
         if a.harness_command == "prepare":
-            result = prepare(cfg["project_root"], a.run_id, a.rollout_id, a.source_run, a.incremental)
+            result = prepare(cfg["project_root"], a.run_id, a.rollout_id, a.source_run, a.incremental, gold=a.gold)
         elif a.harness_command == "run":
             result = run(cfg["project_root"], a.run_id, a.eval_id, a.gold, a.incremental)
         else:
-            result = run_status(cfg["project_root"], a.run_id)
+            if cfg.get('benchmark', {}).get('backend') == 'hero640':
+                from core.io import run_path
+                path = run_path(cfg, a.run_id) / 'harness/status.json'
+                result = read_json(path) if path.exists() else {'run_id': a.run_id, 'stage': 'not_started'}
+            else:
+                result = run_status(cfg["project_root"], a.run_id)
         publish_artifacts()
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if a.command == "report":
         from application.execution.report import report
         result = report(cfg["project_root"], a.run_id)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if a.command == 'hero':
+        if a.set or a.analysis_run_id:
+            parser.error('HERO publication uses the root configuration')
+        from catalog.hero import prepare_runtime, import_tasks
+        if a.hero_command == 'images-recover':
+            from runtime.images.nas import recover_failed_loads
+            result = recover_failed_loads(cfg['project_root'], a.run_id)
+        else:
+            result = (prepare_runtime(cfg, a.gym_archive, a.multi_archive, a.dependencies)
+                  if a.hero_command == 'runtime-prepare' else
+                  import_tasks(cfg, a.source, a.revision, a.runtime_root))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if a.command == "swebench":
@@ -1357,6 +1450,11 @@ def main(argv=None):
                 result = sync(cfg, source_path=a.source, image_plans=a.image_plan, output=a.output, apply=a.apply)
             else:
                 result = list_tasks(cfg, group=a.group, output=a.output)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
+        if a.swebench_command == "images-repair":
+            from runtime.images.swebench_repair import prepare
+            result = prepare(cfg["project_root"], a.run_id, a.publication_id, a.task_id, a.kind)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return
         if a.swebench_command == "images-pull":
@@ -1415,7 +1513,7 @@ def main(argv=None):
                 cfg, a.run_id, operation=a.operation, tasks_file=a.tasks_file,
                 task_ids=a.task_id, partition=a.partition, repeat_count=a.repeat_count,
                 from_run=a.from_run, clone_overrides=a.set, parallel_config=a.parallel_config,
-                reverse_task_order=a.reverse_task_order))}
+                reverse_task_order=a.reverse_task_order, key_step_config=a.key_step_config))}
         elif a.run_command == "queue-resume":
             from application.execution.queued_resume import enqueue
             result = enqueue(cfg["project_root"], a.run_id, after_run=a.after_run,
@@ -1425,7 +1523,8 @@ def main(argv=None):
             result = request_failed_retry(cfg["project_root"], a.run_id, request_id=a.request_id,
                 exit_statuses=a.exit_status, task_ids=a.task_id, sample_keys=a.sample_key,
                 expected_attempts=dict(v.split('=',1) for v in a.expect_attempt), reason=a.reason,
-                accepted_capture_partial=a.accepted_capture_partial)
+                accepted_capture_partial=a.accepted_capture_partial, retry_interrupted=a.retry_interrupted,
+                retry_accepted=a.retry_accepted)
         elif a.run_command == "show":
             result = show_run(cfg["project_root"], a.run_id)
         elif a.run_command == "status":
@@ -1519,7 +1618,9 @@ def main(argv=None):
             parent_experiment_id=a.parent_attempt_id, parent_receipt_sha256=a.parent_receipt_sha256,
             task_partitions=a.task_partitions)
     elif a.command == "tasks-import":
-        result = catalog.register_tasks(read_json(a.list))
+        rows = read_json(a.list)
+        result = (catalog.refresh_task_environments(rows) if a.refresh_environment
+                  else catalog.register_tasks(rows))
     elif a.command == "rollouts-import":
         from rollout.artifacts import import_list
 
@@ -1765,6 +1866,9 @@ def main(argv=None):
                                         reuse_predictions_id=a.reuse_predictions_id,
                                         rollout_ids=a.rollout_id, rollout_list=a.rollout_list,
                                         publication_id=a.publication_id)
+    elif a.command == "difficulty-plot-consensus-spread":
+        from difficulty.evaluation.consensus_spread import plot_consensus_spread
+        result = plot_consensus_spread(cfg, a.run_id, a.plot_id, rollout_ids=a.rollout_id or None, task_id=a.task_id, bins=a.bins)
     elif a.command == "difficulty-plot-parallel":
         from difficulty.evaluation.parallel import list_parallel_trajectories, visualize_parallel
 
@@ -1782,6 +1886,23 @@ def main(argv=None):
             multipliers=a.multipliers, bootstrap_samples=a.bootstrap_samples, seed=a.seed,
             skip_unavailable=a.skip_unavailable,
         )
+    elif a.command == "difficulty-evaluate-consensus-length":
+        from difficulty.evaluation.consensus_length import evaluate_consensus_length
+
+        try:
+            result = evaluate_consensus_length(
+                cfg, a.run_id, a.evaluation_id, rollout_ids=a.rollout_id,
+                bootstrap_samples=a.bootstrap_samples, seed=a.seed,
+            )
+        except (ValueError, OSError, KeyError) as exc:
+            parser.error(str(exc))
+    elif a.command == "difficulty-plot-consensus-length":
+        from difficulty.evaluation.consensus_length_viz import plot_consensus_length
+
+        try:
+            result = plot_consensus_length(cfg, a.plot_id, evaluation_ids=a.evaluation_id)
+        except (ValueError, OSError, KeyError) as exc:
+            parser.error(str(exc))
     else:
         from runtime.containers.recovery import recover
 

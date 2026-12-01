@@ -20,7 +20,7 @@ class RolloutEnvironment:
             raise setup_error(cfg, context, str(exc), stage='preflight') from exc
         self.config = DockerEnvironmentConfig(
             image=spec["image_id"],
-            cwd=cfg["environment"]["cwd"],
+            cwd=spec["cwd"],
             env=factory.policy_for(instance).variables(),
             timeout=cfg["timeouts"]["tool_command_seconds"],
             container_timeout=str(cfg["timeouts"]["container_lifetime_seconds"]),

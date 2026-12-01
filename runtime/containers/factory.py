@@ -14,12 +14,7 @@ import requests
 from core.io import hash_json, now, sha256, write_json
 from runtime.containers.policy import EnvironmentPolicy, parse_probe, probe_command
 from runtime.containers.dependencies import setup_error
-
-
-class EnvironmentSetupFailed(RuntimeError):
-    def __init__(self, message, *, dependency_failure=None):
-        super().__init__(message)
-        self.dependency_failure = dependency_failure
+from runtime.containers.errors import EnvironmentSetupFailed
 
 
 class ContainerCorrupted(RuntimeError):
@@ -106,7 +101,7 @@ class ManagedContainer:
         if not isinstance(supplied, dict):
             supplied = dict(entry.split("=", 1) for entry in supplied)
         kwargs["environment"] = {**supplied, **env}
-        kwargs.setdefault("workdir", self.factory.cfg["environment"]["cwd"])
+        kwargs.setdefault("workdir", self.policy.environment["cwd"])
         return self.raw.exec_run(cmd, **kwargs)
 
     def remove(self, **kwargs):
@@ -130,7 +125,11 @@ class ContainerFactory:
 
             assert_data_root(cfg, self.client.info())
         try:
-            self.policy = EnvironmentPolicy(cfg)
+            if cfg.get('benchmark', {}).get('backend') == 'hero640':
+                from runtime.containers.policy import PrebuiltEnvironmentPolicy
+                self.policy = PrebuiltEnvironmentPolicy(cfg, {'cwd': '/tmp', 'activation': 'none'})
+            else:
+                self.policy = EnvironmentPolicy(cfg)
         except ValueError as exc:
             run_id = cfg.get('run_id') or cfg.get('evaluation_run_id')
             if not run_id:
@@ -155,6 +154,13 @@ class ContainerFactory:
         return self._image_manager
 
     def policy_for(self, instance: dict) -> EnvironmentPolicy:
+        if instance.get("hero_runtime"):
+            from runtime.containers.policy import PrebuiltEnvironmentPolicy
+            iid = instance["instance_id"]
+            with self._lock:
+                if iid not in self._task_policies:
+                    self._task_policies[iid] = PrebuiltEnvironmentPolicy(self.cfg, instance["hero_runtime"])
+                return self._task_policies[iid]
         from runtime.containers.repairs import environment_overrides
 
         overrides = environment_overrides(self.cfg, instance)
@@ -205,8 +211,6 @@ class ContainerFactory:
                 from runtime.images.nas import NasImageStore
 
                 identity = NasImageStore(self.cfg, row["nas_image"]).identity()
-                if iid in self.images and self.images[iid]["image_id"] != identity["image_id"]:
-                    raise ValueError(f"NAS image identity changed for {iid}")
                 # Lock immutable OCI identities without loading the whole cohort.
                 self.images[iid] = identity
                 continue
@@ -221,6 +225,12 @@ class ContainerFactory:
         self.lock_images([instance])
         volumes = ({e["wheelhouse"]: {"bind": "/opt/dycon-wheels", "mode": "ro"}}
                    if e["wheelhouse"] else {})
+        from runtime.containers.historical_runtime import mounts as runtime_mounts
+        from runtime.containers.tools import mounts as tool_mounts
+        from runtime.containers.resources import mounts
+        volumes.update(mounts(policy.cfg))
+        volumes.update(runtime_mounts(policy.cfg))
+        volumes.update(tool_mounts(policy.cfg))
         profile = self.cfg.get("execution_context", {}).get("profile", {})
         dependency_snapshot = profile.get("dependency_snapshot")
         if dependency_snapshot:
@@ -243,6 +253,7 @@ class ContainerFactory:
             "environment": policy.variables(),
             "volumes": volumes,
             "command": ["sleep", str(self.cfg["timeouts"]["container_lifetime_seconds"])],
+            **({"entrypoint": []} if instance.get("hero_runtime") else {}),
             "policy_hash": policy.identity(instance["repo"])["policy_hash"],
         }
 
@@ -264,7 +275,7 @@ class ContainerFactory:
         from runtime.images.nas import NasImageStore
 
         store = NasImageStore(self.cfg, instance["nas_image"])
-        lease = self.image_manager.lease(store)
+        lease = self.image_manager.lease(store) if store.deep else self.image_manager.lease(store, deep=False)
         lease.__enter__()
         try:
             # Docker rootless may reset the API connection while concurrently
@@ -309,6 +320,7 @@ class ContainerFactory:
             environment=spec["environment"],
             volumes=spec["volumes"],
             command=spec["command"],
+            **({"entrypoint": spec["entrypoint"]} if instance.get("hero_runtime") else {}),
             detach=True,
             name="dycon-" + context.role + "-" + uuid.uuid4().hex[:16],
             labels={
@@ -340,9 +352,11 @@ class ContainerFactory:
                 str(seconds),
                 "bash",
                 "-lc",
-                "source /opt/miniconda3/bin/activate && conda activate testbed && " + command,
+                (container.policy.activation + " && " if container.instance.get("hero_runtime")
+                 and container.policy.activation else "" if container.instance.get("hero_runtime") else
+                 "source /opt/miniconda3/bin/activate && conda activate testbed && ") + command,
             ],
-            workdir=cwd or self.cfg["environment"]["cwd"],
+            workdir=cwd or container.policy.environment["cwd"],
         )
         code = result.exit_code
         return {
@@ -351,7 +365,51 @@ class ContainerFactory:
             "exception_info": "CommandTimeout" if code == 124 else "CommandKilled" if code == 137 else "",
         }
 
+    def collect_eval_receipts(self, container, binding):
+        """Copy bounded regular JSON evidence before removing the task container."""
+        import hashlib
+        import io
+        import re
+        import tarfile
+        token = binding.get("token", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise ValueError("Invalid eval receipt token")
+        stream, _ = container.raw.get_archive("/tmp/dycon-pytest-" + token)
+        archive = bytearray()
+        for chunk in stream:
+            archive.extend(chunk)
+            if len(archive) > 64 * 1024 * 1024:
+                raise ValueError("Eval receipt archive exceeds limit")
+        destination = container.context.output_dir / "pytest-receipts"
+        destination.mkdir(parents=True, exist_ok=True)
+        files = []
+        names = set()
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            for member in tar:
+                name = Path(member.name).name
+                if not name.endswith((".json", ".txt")):
+                    continue
+                if (not member.isfile() or member.size > 32 * 1024 * 1024
+                        or name in names or len(files) >= 512
+                        or len(Path(member.name).parts) != 2):
+                    raise ValueError("Invalid or oversized eval receipt member")
+                names.add(name)
+                raw = tar.extractfile(member).read()
+                (destination / name).write_bytes(raw)
+                files.append({"name": name, "sha256": hashlib.sha256(raw).hexdigest(),
+                              "size": len(raw)})
+        return files
+
     def probe(self, container: ManagedContainer, filename: str) -> dict:
+        if container.instance.get("hero_runtime"):
+            out = self.execute(container, "pwd; git --version", 15)
+            if out["returncode"]:
+                raise EnvironmentSetupFailed("Prebuilt image shell/git probe failed: " + out["output"][-1000:])
+            data = {"kind": "prebuilt", "shell_probe": out["output"], "packages": [],
+                    "constraints": [], "packages_hash": hash_json([]),
+                    "policy_hash": container.spec["policy_hash"]}
+            write_json(container.context.output_dir / filename, data)
+            return data
         out = self.execute(container, probe_command(), self.cfg["timeouts"]["bootstrap_seconds"])
         if out["returncode"] != 0:
             reason = None

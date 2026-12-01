@@ -86,12 +86,13 @@ def plugin_fixture(monkeypatch, **engine_kwargs):
     return p, posts, terminal
 
 
-async def collect(p, name="loop", metadata=None, params=None, keywords=False):
-    from runtime.serving.vllm_plugin import LOOP_CONTEXT, REQUEST_CONTEXT
+async def collect(p, name="loop", metadata=None, params=None, keywords=False, owner=None):
+    from runtime.serving.vllm_plugin import LOOP_CONTEXT, OWNER_CONTEXT, REQUEST_CONTEXT
 
     md = {"session_id": "s", "decision_id": "d", "branch_id": 0,
           "api_attempt_id": name, "anchors": ["think_close"]} if metadata is None else metadata
-    token = REQUEST_CONTEXT.set(md)
+    token = REQUEST_CONTEXT.set(md if md else None)
+    owner_token = OWNER_CONTEXT.set(owner)
     try:
         stream = p.engine.generate(prompt={}, sampling_params=params or Params(), request_id=name) if keywords else (
             p.engine.generate({}, params or Params(), name))
@@ -100,6 +101,35 @@ async def collect(p, name="loop", metadata=None, params=None, keywords=False):
         return result
     finally:
         REQUEST_CONTEXT.reset(token)
+        OWNER_CONTEXT.reset(owner_token)
+
+
+@pytest.mark.parametrize("captured", [False, True])
+@pytest.mark.parametrize("mode", ["reasoning", "post_close", "replay", "disabled", "auxiliary"])
+def test_single_owner_uses_guard_and_small_terminal_receipt(monkeypatch, tmp_path, captured, mode):
+    from core.io import hash_json, read_json
+
+    p, posts, terminal = plugin_fixture(monkeypatch, active=mode != "post_close")
+    p.request_receipt_root = tmp_path
+    p.parallel_options["reasoning_loop"]["include_post_close"] = True
+    if mode == "disabled":
+        p.parallel_options["reasoning_loop"]["enabled"] = False
+    owner = {"session_id": "single", "api_attempt_id": "a", "request_role":
+             "auxiliary" if mode == "auxiliary" else "agent_decision", "terminal_summary_only": True}
+    metadata = {"session_id": "single", "api_attempt_id": "a"} if captured else {}
+    if mode == "replay":
+        metadata["replay"] = True
+    result = asyncio.run(collect(p, metadata=metadata, owner=owner))
+    expected = mode in {"reasoning", "post_close"}
+    assert bool(p.engine.aborts) == expected
+    assert result[-1].outputs[0].finish_reason == ("abort" if expected else "length")
+    receipt = read_json(tmp_path / (hash_json(["single", "a"]) + ".json"))
+    assert "output_token_ids" not in receipt and "prompt_token_ids" not in receipt
+    assert receipt["output_tokens"] == (64 if expected else 256)
+    assert terminal == []  # Single requests never enter parallel scoring.
+    if expected:
+        assert receipt["reasoning_loop"]["abort_completed"] is True
+        assert receipt["reasoning_loop"]["phase"] == mode
 
 
 @pytest.mark.parametrize("keywords", [False, True])

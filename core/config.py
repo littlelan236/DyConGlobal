@@ -210,11 +210,12 @@ class Agent(Strict):
 
 
 class Images(Strict):
-    load_workers: int = Field(gt=0, le=8)
+    # Harbor image preparation only; NAS imports do not use loading slots.
+    load_workers: int = Field(gt=0, le=24)
     reserve_bytes: int = Field(ge=0)
     expansion_factor: float = Field(ge=1)
     minimum_load_bytes: int = Field(ge=0)
-    max_reserved_bytes: int = Field(gt=0)
+    max_reserved_bytes: int | None = Field(default=None, gt=0)
     load_seconds: int = Field(gt=0)
     admission_seconds: int = Field(gt=0)
     cleanup: bool
@@ -302,7 +303,8 @@ class VLLMHidden(Strict):
     enable_chunked_prefill: bool = True
     enable_prefix_caching: bool = True
     moe_backend: Literal["auto", "triton"] = "auto"
-    capture_budget_bytes: int = Field(default=268435456, gt=0)
+    # None disables the native CPU/device capture storage limits.
+    capture_budget_bytes: int | None = Field(default=268435456, gt=0)
     fetch_bytes: int = Field(default=16777216, gt=0)
 
     @model_validator(mode="after")
@@ -327,8 +329,9 @@ class Hidden(Strict):
 
 
 class Benchmark(Strict):
-    backend: Literal["swebench", "skillsbench", "webarena_verified", "swebench_pro_v2", "terminalbench_2_1"] = "swebench"
+    backend: Literal["swebench", "hero640", "skillsbench", "webarena_verified", "swebench_pro_v2", "terminalbench_2_1"] = "swebench"
     snapshot_ref: str | None = None
+    hero_review_enabled: bool = True
     partition: Literal["train", "val", "test", "excluded"] | None
 
 
@@ -372,6 +375,7 @@ class CaptureLogprobs(Strict):
 
 class Capture(Strict):
     enabled: bool = False
+    hidden_states_enabled: bool = True
     backend: Literal["easysteer"] = "easysteer"
     mode: Literal["online"] = "online"
     graph_mode: Literal["FULL"] = "FULL"
@@ -405,6 +409,8 @@ class Capture(Strict):
 
     @model_validator(mode="after")
     def raw_logprob_capture(self):
+        if self.enabled and not (self.hidden_states_enabled or self.logprobs.enabled):
+            raise ValueError("Capture requires hidden states or online logprobs")
         if self.logprobs.enabled:
             if not self.enabled or not self.export.enabled:
                 raise ValueError("capture.logprobs requires persisted native capture")
@@ -618,7 +624,11 @@ class Harbor(Strict):
         return self
 
 
+from rollout.key_steps.config import KeyStepConfig
+
+
 class Config(Strict):
+    key_steps: KeyStepConfig | None = None
     schema_version: Literal[1]
     paths: Paths
     benchmark: Benchmark
@@ -705,7 +715,8 @@ class Config(Strict):
                 and not self.parallel.dynamic_branch_admission
                 and self.parallel.max_inflight_branches < self.parallel.branch_count):
             raise ValueError("parallel capacity must accommodate one decision")
-        if self.parallel.enabled and self.parallel.branch_count > 1 and not self.capture.enabled:
+        if (self.parallel.enabled and self.parallel.branch_count > 1
+                and not (self.capture.enabled and self.capture.hidden_states_enabled)):
             raise ValueError("parallel rollout requires online capture for branch hidden")
         if self.parallel.enabled and self.parallel.branch_count > 1:
             if not self.capture.export.enabled or "think_close" not in self.capture.anchors:
@@ -797,6 +808,8 @@ def resolve_values(raw, path, *, overrides=(), run_policy=False, source_sha256=N
                     prune_implicit_nulls(value[key], source[key])
         prune_implicit_nulls(cfg.get('parallel', {}), raw.get('parallel', {}))
     # New serving modes must not change hashes of existing YAML configurations.
+    if 'hero_review_enabled' not in raw['benchmark']:
+        cfg['benchmark'].pop('hero_review_enabled', None)
     for field in ("trajectory_sharding", "replica_base_urls", "max_cpu_workers_per_gpu", "startup_mode", "lora"):
         if field not in raw["serving"]:
             cfg["serving"].pop(field, None)
@@ -850,6 +863,8 @@ def resolve_values(raw, path, *, overrides=(), run_policy=False, source_sha256=N
     # Preserve old snapshot/config identities when the new optional pilot is absent.
     if "ridge_probe" not in raw.get("difficulty", {}):
         cfg["difficulty"].pop("ridge_probe")
+    if "key_steps" not in raw:
+        cfg.pop("key_steps", None)
     if "parallel" not in raw:
         cfg.pop("parallel")
     elif "reasoning_loop" not in raw["parallel"]:

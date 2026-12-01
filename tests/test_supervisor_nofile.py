@@ -27,6 +27,24 @@ def test_supervisor_nofile_limit_is_applied(monkeypatch):
     assert result["soft_limit"] == 262144
 
 
+def test_supervisor_nofile_default_matches_configured_default(monkeypatch):
+    from application.execution import supervisor
+
+    calls = []
+    limits = [1024, 1048576]
+    def getrlimit(resource):
+        return tuple(limits)
+    def setrlimit(resource, new_limits):
+        calls.append((resource, new_limits))
+        limits[:] = new_limits
+    fake = SimpleNamespace(RLIMIT_NOFILE=7, getrlimit=getrlimit, setrlimit=setrlimit)
+    monkeypatch.setitem(sys.modules, "resource", fake)
+    result = supervisor._apply_open_file_limit({})
+
+    assert calls == [(7, (262144, 1048576))]
+    assert result["soft_limit"] == 262144
+
+
 def test_supervisor_nofile_limit_cannot_exceed_hard_limit(monkeypatch):
     from application.execution import supervisor
 

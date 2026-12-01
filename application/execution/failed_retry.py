@@ -120,7 +120,48 @@ def supersede_incomplete_attempt(run, sample_key, authorization, out, context):
     return True
 
 
-def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=(), sample_keys=(), expected_attempts=None, reason, accepted_capture_partial=False):
+def _eligible_failed_retry(outcome, exit_statuses, accepted_capture_partial=False):
+    status = outcome.get('exit_status')
+    disposition = outcome.get('disposition')
+    partial = (accepted_capture_partial and disposition == 'accepted'
+               and outcome.get('capture_status') == 'partial')
+    context_error = (disposition == 'accepted' and status == 'ContextWindowExceededError'
+                     and status in exit_statuses)
+    cancelled = (status == 'Cancelled' and disposition == 'interrupted'
+                 and 'Cancelled' in exit_statuses)
+    setup_failure = (status == 'EnvironmentSetupFailed' and disposition == 'infrastructure_retry'
+                     and status in exit_statuses)
+    return disposition in {'failed', 'blocked'} or partial or context_error or cancelled or setup_failure
+
+
+def _retry_source(run, item, progress_samples, generation, retry_interrupted):
+    work = run / 'rollout/tasks' / item['instance_id'] / 'repetitions' / item['repetition_id']
+    path = work / 'result.json'
+    cursor = progress_samples.get(item['sample_key'])
+    if retry_interrupted and cursor and cursor.get('exit_status') == 'Running':
+        attempt_id = cursor.get('attempt_id')
+        if attempt_id:
+            out = work / 'attempts' / identifier(attempt_id)
+            context_path, started_path = out / 'attempt-context.json', out / 'attempt-started.json'
+            if not (out / 'attempt.json').exists() and context_path.exists() and started_path.exists():
+                context, started = read_json(context_path), read_json(started_path)
+                if (context.get('sample_key') != item['sample_key']
+                        or context.get('attempt_id') != attempt_id
+                        or started.get('attempt_id') != attempt_id):
+                    raise ValueError('Interrupted retry source identity changed')
+                execution = started.get('execution_attempt_id')
+                if execution is not None and (generation is None or int(execution) > int(generation)):
+                    raise ValueError('Interrupted retry source belongs to a newer execution')
+                # Reuse WorkerFailure authorization to bypass incomplete capture
+                # recovery; keep every old raw trajectory/context byte untouched.
+                return path, {**item, 'attempt_id': None, 'exit_status': 'WorkerFailure',
+                              'disposition': 'failed', 'interrupted_attempt_id': attempt_id,
+                              'seed_round': context['seed_round'],
+                              'effective_seed': context['effective_seed']}, False
+    return path, read_json(path) if path.exists() else cursor, path.exists()
+
+
+def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=(), sample_keys=(), expected_attempts=None, reason, accepted_capture_partial=False, retry_interrupted=False, retry_accepted=False):
     root = Path(root).resolve()
     run_id, request_id = identifier(run_id), identifier(request_id)
     if not reason or not reason.strip() or (not exit_statuses and not accepted_capture_partial):
@@ -128,13 +169,26 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
     selectors = {'exit_statuses': sorted(set(exit_statuses)), 'task_ids': sorted(set(task_ids))}
     if accepted_capture_partial:
         selectors['accepted_capture_partial'] = True
+    if retry_accepted:
+        if not sample_keys or set(expected_attempts or {}) != set(sample_keys):
+            raise ValueError('Accepted retries require exact sample keys and expected attempts')
+        selectors['retry_accepted'] = True
+    if retry_interrupted:
+        if 'WorkerFailure' not in exit_statuses:
+            raise ValueError('Interrupted retries require explicit WorkerFailure selection')
+        selectors['retry_interrupted'] = True
 
     def partial(outcome):
         return (accepted_capture_partial and outcome.get('disposition') == 'accepted'
                 and outcome.get('capture_status') == 'partial')
 
+    def accepted_override(outcome):
+        return (retry_accepted and outcome.get('disposition') == 'accepted'
+                and outcome.get('exit_status') in exit_statuses)
+
     def eligible(outcome):
-        return outcome.get('disposition') in {'failed', 'blocked'} or partial(outcome)
+        return accepted_override(outcome) or _eligible_failed_retry(
+            outcome, exit_statuses, accepted_capture_partial)
 
     expected_attempts = dict(expected_attempts or {})
     if not set(expected_attempts).issubset(set(sample_keys)):
@@ -184,13 +238,12 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
             for key, item in selected.items():
                 if task_ids and item['instance_id'] not in task_ids:
                     raise ValueError('Exact sample does not match task selector')
-                path = run / 'rollout/tasks' / item['instance_id'] / 'repetitions' / item['repetition_id'] / 'result.json'
-                outcome = read_json(path) if path.exists() else progress_samples.get(key)
+                path, outcome, _ = _retry_source(run, item, progress_samples, generation, retry_interrupted)
                 if outcome is None:
                     raise ValueError('Exact sample has no terminal outcome')
                 if outcome.get('exit_status') not in exit_statuses and not partial(outcome):
                     raise ValueError('Exact sample does not match failure status')
-                if key in expected_attempts and outcome.get('attempt_id') != expected_attempts[key]:
+                if key in expected_attempts and outcome.get('interrupted_attempt_id', outcome.get('attempt_id')) != expected_attempts[key]:
                     raise ValueError('Exact sample current attempt changed')
                 if not eligible(outcome):
                     raise ValueError('Only failed/blocked results or explicitly selected accepted capture partial results may be retried')
@@ -201,8 +254,8 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
             if task_ids and item['instance_id'] not in task_ids:
                 continue
             work = run / 'rollout/tasks' / item['instance_id'] / 'repetitions' / item['repetition_id']
-            p = work / 'result.json'
-            outcome = read_json(p) if p.exists() else progress_samples.get(item['sample_key'])
+            p, outcome, source_is_result = _retry_source(
+                run, item, progress_samples, generation, retry_interrupted)
             if outcome is None:
                 continue
             if outcome.get('exit_status') not in exit_statuses and not partial(outcome):
@@ -214,7 +267,9 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
             superseded_attempts = []
             for attempt in sorted((work / 'attempts').glob('*/attempt.json')):
                 value = read_json(attempt)
-                if not eligible(value) and not (partial(outcome) and value.get('disposition') == 'accepted'):
+                supersede_accepted_history = ((partial(outcome) or accepted_override(outcome))
+                                              and value.get('disposition') == 'accepted')
+                if not eligible(value) and not supersede_accepted_history:
                     continue
                 if value.get('sample_key') != item['sample_key']:
                     raise ValueError('Retry attempt sample identity mismatch')
@@ -236,12 +291,12 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
                     'attempt_id': None,
                     'outcome_sha256': hash_json(outcome),
                     'source_path': (
-                        str(p.relative_to(run)) if p.exists()
+                        str(p.relative_to(run)) if source_is_result
                         else 'progress.json#samples/' + item['sample_key']
                     ),
-                    'source_sha256': sha256(p) if p.exists() else sha256(progress_path),
+                    'source_sha256': sha256(p) if source_is_result else sha256(progress_path),
                     'source_kind': (
-                        'result_without_physical_attempt' if p.exists()
+                        'result_without_physical_attempt' if source_is_result
                         else 'progress_cursor_without_result'
                     ),
                 })
@@ -253,7 +308,7 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
                     raise ValueError('Canonical failed cursor and physical outcome disagree')
             archived_result = target.parent / 'before' / item['sample_key'] / 'result.json'
             archived_result.parent.mkdir(parents=True, exist_ok=True)
-            if p.exists():
+            if source_is_result:
                 shutil.copyfile(p, archived_result)
                 source_result_sha256 = sha256(p)
             else:

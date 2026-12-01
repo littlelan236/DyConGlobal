@@ -28,7 +28,7 @@ def _selection_from_tasks(catalog: Catalog, task_ids=(), partition=None, cfg=Non
     from core.backends import identity
     benchmark = identity(cfg or {})[0]
     revision = None
-    if benchmark in {"skillsbench", "webarena_verified", "swebench_pro_v2", "terminalbench_2_1"}:
+    if benchmark in {"hero640", "skillsbench", "webarena_verified", "swebench_pro_v2", "terminalbench_2_1"}:
         ref = (cfg or {}).get("benchmark", {}).get("snapshot_ref")
         if not ref:
             raise ValueError(f"{benchmark} requires benchmark.snapshot_ref")
@@ -76,7 +76,7 @@ def _selection_from_tasks(catalog: Catalog, task_ids=(), partition=None, cfg=Non
 
 def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partition=None, repeat_count=1,
                from_run=None, clone_overrides=(), parallel_config=None,
-               reverse_task_order=False, online_work_items=None):
+               reverse_task_order=False, online_work_items=None, key_step_config=None):
 
     run_id = identifier(run_id)
 
@@ -109,8 +109,8 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
         if tasks_file or partition is not None:
             raise ValueError('A frozen clone accepts only an optional --task-id subset')
         source = load_plan(root, identifier(from_run))
-        if operation != 'rollout' or source['plan']['operation'] != operation:
-            raise ValueError('Frozen cloning requires a rollout source and destination')
+        if operation not in {'rollout', 'harness'} or source['plan']['operation'] != operation:
+            raise ValueError('Frozen cloning requires matching rollout or harness operations')
         if repeat_count != source['plan']['repeat_count']:
             raise ValueError('Frozen cloning retains source repeat_count')
         allowed = {'serving.gpus', 'serving.tensor_parallel_size', 'serving.base_url',
@@ -121,8 +121,12 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
                    'generation.max_tokens', 'generation.thinking_token_budget',
                    'generation.require_reasoning_close',
                    'webarena.environment_pool_ref', 'webarena.browser_image_ref',
-                   'parallel.estimator_ref',
+                   'parallel.estimator_ref', 'parallel.branch_count', 'parallel.save_sites', 'environment.docker_host',
                    'paths.artifact_roots', 'model.verify_identity'}
+        if operation == 'harness':
+            allowed = {'environment.wheelhouse', 'environment.variables',
+                       'execution.harness_workers', 'execution.infrastructure_retry_limit',
+                       'timeouts.evaluation_seconds'}
         cfg = copy.deepcopy(source['config'])
         frozen_selection = copy.deepcopy(cfg.pop('selection'))
         cfg.pop('selection_sha256', None)
@@ -134,6 +138,7 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
             if dotted not in allowed:
                 raise ValueError("Unsupported frozen-clone override: " + dotted)
             section, field = dotted.split(".", 1)
+            cfg.setdefault(section, {})
             parsed = yaml.safe_load(value)
             changes.append({"path": dotted, "before": cfg[section].get(field), "after": parsed})
             cfg[section][field] = parsed
@@ -188,6 +193,15 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
     cfg, parallel_input = apply_run_parallel(
         cfg, parallel_config, from_run=from_run, overrides=clone_overrides or cfg.get("overrides", ()))
 
+    if key_step_config is not None:
+        if operation != "rollout" or parallel_config is not None:
+            raise ValueError("--key-step-config requires rollout and cannot combine --parallel-config")
+        from rollout.key_steps.config import prepare as prepare_key_steps
+        cfg = prepare_key_steps(cfg, key_step_config, from_run=from_run)
+        parallel_input = None
+    elif cfg.get("key_steps"):
+        raise ValueError("Cloning a key-step run requires an explicit --key-step-config")
+
     if tasks_file:
 
         payload = read_json(tasks_file)
@@ -211,6 +225,26 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
     selection = frozen_selection if frozen_selection is not None else _selection_from_tasks(
         catalog, task_ids=task_ids, partition=partition, cfg=cfg)
 
+    key_settings = cfg.get("key_steps") or {}
+    if key_settings.get("replay_mode") == "relaxed":
+        source_selection = key_settings["inventory"].get("source_selection")
+        if not isinstance(source_selection, dict):
+            raise ValueError("Relaxed historical continuation lacks its frozen source task selection")
+        requested_ids = set(task_ids)
+        frozen_tasks = source_selection.get("tasks", {})
+        selected_tasks = {
+            key: value for key, value in frozen_tasks.items()
+            if value.get("instance_id") in requested_ids
+        }
+        if {x.get("instance_id") for x in selected_tasks.values()} != requested_ids:
+            raise ValueError("Requested tasks are outside the historical frozen selection")
+        selection = {
+            **source_selection,
+            "task_keys": sorted(selected_tasks),
+            "tasks": selected_tasks,
+            "rollout_ids": [],
+        }
+
     if not selection["task_keys"]:
 
         raise ValueError("Run task selection is empty")
@@ -230,7 +264,8 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
     branch_count = cfg.get("parallel", {}).get("branch_count", 1) if operation == "rollout" else 1
     online_contract = None
     if online_work_items is None:
-        work_items = make_work_items(selection, run_id, repeat_count, cfg["generation"]["seed"], branch_count)
+        from rollout.key_steps.config import work_items as planned_work_items
+        work_items = planned_work_items(cfg, selection, run_id, repeat_count)
     else:
         if repeat_count < 2:
             raise ValueError("online runs require one DyCon and at least one baseline repetition")
@@ -275,7 +310,7 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
 
         for key in keys[:-1]:
 
-            target = target[key]
+            target = target.setdefault(key, {})
 
         target[keys[-1]] = yaml.safe_load(raw_value)
 
@@ -284,6 +319,11 @@ def create_run(cfg, run_id, *, operation, tasks_file=None, task_ids=(), partitio
             k: v for k, v in cfg["parallel"].items() if k != "estimator_sha256"}
     # Human-readable YAML is an input surface; the derived value is recorded
     # only in resolved-config.json and the audit/hash chain.
+    if cfg.get("key_steps"):
+        effective_config["key_steps"] = cfg["key_steps"]
+        effective_config["parallel"] = {k:v for k,v in cfg["parallel"].items() if k != "estimator_sha256"}
+        effective_config["capture"] = cfg["capture"]
+        effective_config["execution"] = cfg["execution"]
     effective_config.get("parallel", {}).pop("max_inflight_branches", None)
 
     (run / "config.yaml").write_text(
@@ -508,14 +548,9 @@ def load_plan(root, run_id, *, allow_incomplete_revision=None, allow_incomplete_
 
         raise ValueError("Run repeat count disagrees with work items")
 
-    expected = make_work_items(
-
-        cfg["selection"], run_id, plan["repeat_count"], cfg["generation"]["seed"],
-
-        cfg.get("parallel", {}).get("branch_count", 1),
-        extension=plan.get("sampling_extension"),
-
-    )
+    from rollout.key_steps.config import work_items as planned_work_items
+    expected = planned_work_items(cfg, cfg["selection"], run_id, plan["repeat_count"],
+                                  extension=plan.get("sampling_extension"))
 
     if plan.get("online_contract") is not None:
         from RL.online_runtime import make_online_run_work_items

@@ -34,14 +34,20 @@ NATIVE_CONTEXT = ContextVar("dycon_native_request", default=None)
 CONTROL_DEADLINE = ContextVar("dycon_control_deadline", default=None)
 
 
+def capture_rows_need_processing(raw, export_enabled, scoring_enabled):
+    return bool(raw and any(raw) and (export_enabled or scoring_enabled))
+
+
 class DyConCapturePlugin:
     name = "dycon_capture"
     required_tasks = None
+    capture_hidden_states = True
 
     def __init__(self):
         self.engine = None
         self.task: asyncio.Task | None = None
         self.control_url = os.environ.get("DYCON_CAPTURE_CONTROL_URL")
+        self.capture_hidden_states = os.environ.get("DYCON_CAPTURE_HIDDEN_STATES", "1") == "1"
         self.control_only = os.environ.get('DYCON_REQUEST_CONTROL_ONLY') == '1'
         self.staging = Path(os.environ.get("DYCON_CAPTURE_STAGING_ROOT", "hidden/online/staging"))
         self.layers = json.loads(os.environ.get("DYCON_CAPTURE_LAYERS", "[]"))
@@ -85,10 +91,12 @@ class DyConCapturePlugin:
         self.cancel_token = os.environ.get("DYCON_CANCEL_TOKEN", "")
         self.owner_run = os.environ.get("DYCON_CANCEL_OWNER_RUN")
         self.owner_attempt = os.environ.get("DYCON_EXECUTION_ATTEMPT")
-        from runtime.serving.execution import ExecutionLane
+        from runtime.serving.execution import ExecutionLane, branch_admission_queue_capacity
 
         capacity = max(128, self.parallel_options.get("max_inflight_branches", 16) * 4)
-        self.wait_lane = ExecutionLane("dycon-admission", 16, capacity)
+        wait_capacity = (branch_admission_queue_capacity(self.parallel_options)
+                         if self.parallel_options.get("dynamic_branch_admission") else capacity)
+        self.wait_lane = ExecutionLane("dycon-admission", 16, wait_capacity)
         self.receipt_workers = int(os.environ.get("DYCON_CAPTURE_RECEIPT_WORKERS", "4"))
         if not 1 <= self.receipt_workers <= 128:
             raise ValueError("Capture receipt workers must be in [1, 128]")
@@ -187,7 +195,9 @@ class DyConCapturePlugin:
     def attach_router(self, app):
         @app.middleware("http")
         async def provenance(request, call_next):
-            if request.method != "POST" or request.url.path != "/v1/chat/completions":
+            native_probe = (request.url.path == "/v1/completions"
+                            and self.parallel_options.get("branch_probe") is not None)
+            if request.method != "POST" or (request.url.path != "/v1/chat/completions" and not native_probe):
                 return await call_next(request)
             body = await request.json()
             metadata = body.pop("dycon_capture", None)
@@ -200,7 +210,8 @@ class DyConCapturePlugin:
             if metadata is not None:
                 metadata = dict(metadata)
                 metadata["capture_select"] = self.select
-                metadata["message_index"] = len(body.get("messages", []))
+                if not native_probe:
+                    metadata["message_index"] = len(body.get("messages", []))
             request._body = json.dumps(body).encode()
             context = REQUEST_CONTEXT.set(metadata)
             owner_context = OWNER_CONTEXT.set(owner)
@@ -320,6 +331,9 @@ class DyConCapturePlugin:
         @app.post("/dycon/capture/engine/mode")
         async def mode(request: Request):
             body = await request.json()
+            if not self.capture_hidden_states:
+                from starlette.exceptions import HTTPException
+                raise HTTPException(409, "Hidden-state capture is disabled")
             method = "start_capture" if body["enabled"] else "stop_capture"
             results = await self.engine.collective_rpc(
                 method, args=(STREAM,), kwargs=self.stream_options if body["enabled"] else {}
@@ -366,12 +380,13 @@ class DyConCapturePlugin:
 
         @app.get("/dycon/capture/engine/status")
         async def status():
-            if self.engine is not None:
+            if self.engine is not None and self.capture_hidden_states and self.control_url:
                 self.worker_statuses = await self.engine.collective_rpc("capture_status", args=(STREAM,))
             return {
                 "enabled": self.engine is not None,
                 "layers": self.layers,
-                "stream": STREAM,
+                "stream": STREAM if self.capture_hidden_states and self.control_url else None,
+                "logprobs_enabled": os.environ.get("DYCON_RAW_T1_ENABLED") == "1",
                 "rows_published": self.rows_published,
                 "control_seconds": self.control_seconds,
                 "receipt_workers": self.receipt_workers,
@@ -400,6 +415,10 @@ class DyConCapturePlugin:
             return
         if not self.control_url or engine_client is None:
             return
+        if not self.capture_hidden_states:
+            self.engine = engine_client
+            self._attach_admission()
+            return
         if not self.layers:
             raise RuntimeError("DYCON_CAPTURE_LAYERS must contain at least one layer")
         from vllm.capture import SelectSpec
@@ -421,8 +440,8 @@ class DyConCapturePlugin:
             "layers": self.layers,
             "dtype": "float32",
             "select": SelectSpec(**spec).to_wire() if "phase" not in spec else spec,
-            "budget_bytes": int(os.environ.get("DYCON_CAPTURE_BUDGET_BYTES", "268435456")),
-            "device_budget_bytes": int(os.environ.get("DYCON_CAPTURE_BUDGET_BYTES", "268435456")),
+            "budget_bytes": json.loads(os.environ.get("DYCON_CAPTURE_BUDGET_BYTES", "268435456")),
+            "device_budget_bytes": json.loads(os.environ.get("DYCON_CAPTURE_BUDGET_BYTES", "268435456")),
         }
         await engine_client.collective_rpc("configure_capture_execution")
         results = await engine_client.collective_rpc(
@@ -567,7 +586,7 @@ class DyConCapturePlugin:
                 if required is not None and (len(request.prompt_token_ids or []) + required > owner['max_model_len']
                         or request.sampling_params.max_tokens != required):
                     raise ValueError('ContextWindowExceeded: rendered prompt plus frozen output budget exceeds context; output budget cannot be silently reduced')
-            if metadata is None and not self.control_only:
+            if metadata is None and not self.control_only and self.capture_hidden_states:
                 # Missing provenance must not inherit the enabled stream's
                 # selector (e.g. OpenHands condensation and warmup calls).
                 # An empty mapping inherits it, and None disables a filter,
@@ -594,7 +613,7 @@ class DyConCapturePlugin:
                     request.capture_select = {STREAM: SelectSpec(prompt_positions=[-1]).to_wire()}
                 ids = list(request.prompt_token_ids or [])
                 if (
-                    "think_open" in metadata.get("anchors", [])
+                    self.capture_hidden_states and "think_open" in metadata.get("anchors", [])
                     and not metadata.get("replay")
                     and (len(ids) < 2 or ids[-2:] != [248068, 198])
                 ):
@@ -716,8 +735,11 @@ class DyConCapturePlugin:
                     loop.update(final_output_tokens=len(generated),
                                 abort_completed=final.outputs[0].finish_reason == 'abort')
                 value = {'schema_version': 1, 'owner': owner, 'native_request_id': (native_state or {}).get('native_request_id'),
-                         'prompt_token_ids': list(final.prompt_token_ids or []), 'output_token_ids': list(generated),
                          'finish_reason': final.outputs[0].finish_reason, 'reasoning_loop': loop, 'finished_at': now()}
+                if owner.get('terminal_summary_only'):
+                    value.update(prompt_tokens=len(final.prompt_token_ids or []), output_tokens=len(generated))
+                else:
+                    value.update(prompt_token_ids=list(final.prompt_token_ids or []), output_token_ids=list(generated))
                 key = hash_json([owner.get('session_id'), owner.get('api_attempt_id')])
                 await self.failure_lane.run(write_json, self.request_receipt_root / (key + '.json'), value)
                 owner_published = True
@@ -732,13 +754,20 @@ class DyConCapturePlugin:
                 if loop is not None:
                     loop.update(final_output_tokens=len(generated),
                                 abort_completed=final.outputs[0].finish_reason == "abort")
-                    if loop["abort_completed"] and self.scoring is not None:
+                    if loop["abort_completed"] and self.scoring is not None and metadata.get("decision_id"):
                         self.scoring.mark_terminated(metadata, state["native_request_id"], loop)
+                generation_entropy = None
+                if os.environ.get("DYCON_GENERATION_ENTROPY") == "1":
+                    stats = await self.engine.collective_rpc("generation_entropy", args=(native_id, generated))
+                    if len(stats) != 1:
+                        raise ValueError("Generation entropy requires TP=1")
+                    generation_entropy = stats[0]
                 await self._receipt_post(
                     "/dycon/capture/request/output",
                     {
                         "metadata": native_state["binding"],
                         "request_id": native_id,
+                        **({"generation_entropy": generation_entropy} if generation_entropy is not None else {}),
                         "external_response_id": final.request_id,
                         "prompt_token_ids": list(final.prompt_token_ids or []),
                         "output_token_ids": generated,
@@ -824,6 +853,8 @@ class DyConCapturePlugin:
         self.engine.generate = generate
 
     async def drain_once(self):
+        if not self.capture_hidden_states:
+            return
         async with self.drain_lock:
             raw = await self.engine.collective_rpc("fetch_captured", args=(STREAM,), kwargs={"clear": True})
             executions = await self.engine.collective_rpc("fetch_capture_execution")
@@ -846,7 +877,8 @@ class DyConCapturePlugin:
                 for request_id, rows in worker.items():
                     self.execution_intervals.setdefault(request_id, []).extend(rows)
             self.worker_statuses = await self.engine.collective_rpc("capture_status", args=(STREAM,))
-            if raw and any(raw) and self.export_options.get("enabled", True):
+            if capture_rows_need_processing(raw, self.export_options.get("enabled", True),
+                                            self.scoring is not None):
                 await self.publish_lane.run(self._publish, raw)
 
     async def _drain_loop(self):
@@ -1049,7 +1081,7 @@ class DyConCapturePlugin:
             if self.task is not None:
                 self.task.cancel()
                 await self.task
-            if self.engine is not None and self.control_url:
+            if self.engine is not None and self.control_url and self.capture_hidden_states:
                 async with asyncio.timeout(self.control_seconds):
                     await self.drain_once()
                     await self.engine.collective_rpc("stop_capture", args=(STREAM,), kwargs={})

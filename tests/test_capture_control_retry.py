@@ -24,6 +24,16 @@ def request(cfg, run, **overrides):
     return request_failed_retry(cfg['project_root'], run.name, **args)
 
 
+def test_explicit_retry_accepts_environment_setup_failure():
+    from application.execution.failed_retry import _eligible_failed_retry
+
+    outcome = {'exit_status': 'EnvironmentSetupFailed', 'disposition': 'infrastructure_retry'}
+    assert _eligible_failed_retry(outcome, {'EnvironmentSetupFailed'})
+    assert not _eligible_failed_retry(outcome, {'ValueError'})
+    unrelated = {'exit_status': 'VerifierError', 'disposition': 'infrastructure_retry'}
+    assert not _eligible_failed_retry(unrelated, {'VerifierError'})
+
+
 def test_control_revision_preserves_other_settings_and_archives_old_snapshot(cfg):
     cfg = configure(cfg)
     run, _ = prepare(cfg)
@@ -205,6 +215,33 @@ def test_success_cannot_be_requested_for_rerun(cfg, monkeypatch):
         request(cfg, run, exit_statuses=['Submitted'])
 
 
+def test_explicit_context_error_retry_preserves_limits_and_success(cfg, monkeypatch):
+    cfg = configure(cfg, retry=False)
+    run, _ = prepare(cfg, tasks=('a', 'b', 'c'))
+    factory, _, _, _ = fake_runtime(monkeypatch, {
+        'a': ['ContextWindowExceededError'], 'b': ['LimitsExceeded'], 'c': ['Submitted']})
+    old = run_manifest(cfg, run.name, resume=True, factory=factory)
+    context_error = next(v for v in old.values() if v['instance_id'] == 'a')
+    assert context_error['disposition'] == 'accepted'
+    old_file = (run / 'rollout/tasks/a/repetitions/rep-000/attempts'
+                / context_error['attempt_id'] / 'attempt.json')
+    old_bytes = old_file.read_bytes()
+    receipt = request(cfg, run, exit_statuses=['ContextWindowExceededError'])
+    assert receipt['sample_count'] == 1
+    assert receipt['items'][0]['sample_key'] == context_error['sample_key']
+    factory, calls, _, _ = fake_runtime(monkeypatch, ['Submitted'])
+    new = run_manifest(cfg, run.name, resume=True, factory=factory)
+    assert [c[0] for c in calls] == ['a']
+    assert new[context_error['sample_key']]['attempt_id'] != context_error['attempt_id']
+    assert new[context_error['sample_key']]['effective_seed'] == context_error['effective_seed']
+    assert old_file.read_bytes() == old_bytes
+    for key, value in old.items():
+        if value['instance_id'] != 'a':
+            assert new[key] == value
+    with pytest.raises(ValueError, match='Only failed/blocked'):
+        request(cfg, run, request_id='limits-protected', exit_statuses=['LimitsExceeded'])
+
+
 def test_retry_source_tampering_is_rejected(cfg, monkeypatch):
     cfg = configure(cfg)
     run, _ = prepare(cfg)
@@ -286,3 +323,77 @@ def test_plugin_uses_sixteen_receipt_workers_concurrently(monkeypatch):
     finally:
         for lane in [plugin.wait_lane, plugin.receipt_lane, plugin.publish_lane, plugin.control_lane]:
             lane.close()
+
+
+@pytest.mark.parametrize("previous_result", [False, True])
+def test_interrupted_retry_skips_capture_recovery_preserving_source(cfg, monkeypatch, previous_result):
+    from application.execution.failed_retry import worker_failure_authorization
+    cfg = configure(cfg)
+    run, loaded = prepare(cfg)
+    factory, _, _, _ = fake_runtime(monkeypatch, ['ValueError'])
+    old = next(iter(run_manifest(cfg, run.name, resume=True, factory=factory).values()))
+    item = loaded['work_items']['items'][0]
+    work = run / 'rollout/tasks' / item['instance_id'] / 'repetitions' / item['repetition_id']
+    out = work / 'attempts' / old['attempt_id']
+    if previous_result:
+        import shutil
+        fresh = out.with_name('rep-000-attempt-001')
+        fresh.mkdir()
+        for name in ['attempt-context.json', 'attempt-started.json']:
+            shutil.copyfile(out / name, fresh / name)
+        out = fresh
+        old = {**old, 'attempt_id': out.name}
+        for name in ['attempt-context.json', 'attempt-started.json']:
+            path = out / name
+            data = read_json(path)
+            data['attempt_id'] = out.name
+            write_json(path, data)
+    else:
+        (work / 'result.json').unlink()
+    (out / 'attempt.json').unlink(missing_ok=True)
+    write_json(run / 'progress.json', {'samples': {item['sample_key']: {**old, 'exit_status': 'Running'}}})
+    raw = out / 'raw.traj.json'
+    write_json(raw, {'info': {}, 'messages': []})
+    original = raw.read_bytes()
+    receipt = request(cfg, run, exit_statuses=['WorkerFailure', 'ValueError'], retry_interrupted=True)
+    assert receipt['sample_count'] == 1
+    auth = worker_failure_authorization(retry_index(run), item['sample_key'])
+    assert auth['outcome']['interrupted_attempt_id'] == old['attempt_id']
+    assert len(auth['incomplete_attempts']) == 1
+    monkeypatch.setattr('rollout.runner._recover_attempt', lambda *a, **k: pytest.fail('must skip old capture recovery'))
+    factory, calls, _, _ = fake_runtime(monkeypatch, ['Submitted'])
+    new = next(iter(run_manifest(cfg, run.name, resume=True, factory=factory).values()))
+    assert len(calls) == 1
+    assert new['exit_status'] == 'Submitted'
+    assert new['attempt_id'] != old['attempt_id']
+    assert new['effective_seed'] == old['effective_seed']
+    assert raw.read_bytes() == original
+
+
+def test_interrupted_retry_requires_explicit_worker_failure(cfg):
+    cfg = configure(cfg)
+    run, _ = prepare(cfg)
+    with pytest.raises(ValueError, match='WorkerFailure'):
+        request(cfg, run, retry_interrupted=True)
+
+
+def test_selected_accepted_retry_requires_current_attempt_and_preserves_other_results(cfg, monkeypatch):
+    cfg = configure(cfg)
+    run, _ = prepare(cfg, tasks=('a', 'b'))
+    factory, _, _, _ = fake_runtime(monkeypatch, ['Submitted', 'Submitted'])
+    first = run_manifest(cfg, run.name, resume=True, factory=factory)
+    selected = next(outcome for outcome in first.values() if outcome['instance_id'] == 'a')
+    other = next(outcome for outcome in first.values() if outcome['instance_id'] == 'b')
+    key = selected['sample_key']
+    args = dict(exit_statuses=['Submitted'], retry_accepted=True, sample_keys=[key])
+    with pytest.raises(ValueError, match='expected attempts'):
+        request(cfg, run, **args)
+    with pytest.raises(ValueError, match='current attempt changed'):
+        request(cfg, run, expected_attempts={key: 'wrong'}, **args)
+    receipt = request(cfg, run, expected_attempts={key: selected['attempt_id']}, **args)
+    assert [row['sample_key'] for row in receipt['items']] == [key]
+    factory, calls, _, _ = fake_runtime(monkeypatch, ['Submitted'])
+    final = run_manifest(cfg, run.name, resume=True, factory=factory)
+    assert [call[0] for call in calls] == ['a']
+    assert final[key]['attempt_id'] != selected['attempt_id']
+    assert final[other['sample_key']] == other

@@ -103,7 +103,7 @@ def model_config(cfg, capture_context=None, sample=None):
 def make_model(cfg, deadline, capture_context=None, runtime=None, sample=None):
     from uuid import uuid4
 
-    from minisweagent.exceptions import FormatError
+    from minisweagent.exceptions import FormatError, LimitsExceeded
     from minisweagent.models.litellm_model import LitellmModel
 
     from enrichment.trajectory import tools_schema
@@ -113,6 +113,9 @@ def make_model(cfg, deadline, capture_context=None, runtime=None, sample=None):
             super().__init__(*args, **kwargs)
             self._dycon_capture_step = 0
             self._dycon_metric_step = 0
+            self._dycon_terminal_owner = None
+            self._dycon_session_id = (capture_context or {}).get("session_id") if capture_context else None
+            self._dycon_session_id = self._dycon_session_id or ("mini-" + uuid4().hex)
             self.reset_loop_escape()
 
         def reset_loop_escape(self):
@@ -150,15 +153,85 @@ def make_model(cfg, deadline, capture_context=None, runtime=None, sample=None):
 
         def _query(self, messages, **kwargs):
             self.check_cancelled()
+            self._dycon_terminal_owner = None
             capture = self.config.model_kwargs.get("extra_body", {}).get("dycon_capture")
+            api_id = uuid4().hex
             if capture is not None:
-                capture["api_attempt_id"] = uuid4().hex
+                capture["api_attempt_id"] = api_id
+            extra = {**self.config.model_kwargs.get("extra_body", {}), **kwargs.get("extra_body", {})}
+            owner = None
+            if ((runtime or {}).get("request_control_enabled")
+                    and cfg.get("parallel", {}).get("reasoning_loop", {}).get("enabled")
+                    and not (extra.get("dycon_capture") or {}).get("replay")):
+                execution_run = os.environ.get("DYCON_EXECUTION_RUN", "")
+                owner = {
+                    "run_id": (runtime or {}).get("request_owner_run_id") or (capture or {}).get("run_id")
+                              or (Path(execution_run).name if execution_run else None),
+                    "execution_attempt_id": (runtime or {}).get("execution_attempt_id",
+                                                               os.environ.get("DYCON_EXECUTION_ATTEMPT")),
+                    "session_id": self._dycon_session_id, "api_attempt_id": api_id,
+                    "request_role": "agent_decision", "terminal_summary_only": True,
+                }
+                extra["dycon_request_owner"] = owner
+                kwargs["extra_body"] = extra
             from rollout.progress import generation_phase
             from rollout.online_admission import online_request_admission
             with generation_phase(runtime), online_request_admission(cfg, runtime):
-                return super()._query(messages, **kwargs)
+                response = super()._query(messages, **kwargs)
+            self._dycon_terminal_owner = owner
+            return response
+
+        def _parse_actions(self, response):
+            # Read the native outcome before tool parsing. An aborted reasoning
+            # response often has no tool call (or an incomplete one).
+            owner, self._dycon_terminal_owner = self._dycon_terminal_owner, None
+            if owner is not None:
+                import requests
+
+                endpoint = cfg["serving"]["base_url"].rstrip("/").removesuffix("/v1")
+                terminal = requests.post(endpoint + "/dycon/capture/engine/request-terminal", json=owner,
+                    headers={"X-DyCon-Cancel-Token": (runtime or {}).get("cancel_token",
+                                                os.environ.get("DYCON_CANCEL_TOKEN", ""))},
+                    timeout=min(20, deadline.remaining(cfg["timeouts"]["model_seconds"])))
+                terminal.raise_for_status()
+                native = terminal.json()
+                if native.get("owner") != owner:
+                    raise ValueError("Native terminal owner differs from the physical API attempt")
+                loop = native.get("reasoning_loop") or {}
+                if loop.get("abort_completed") is True:
+                    raw = response.model_dump(mode="json")
+                    message = response.choices[0].message.model_dump()
+                    message["extra"] = {"response": raw, **self._calculate_cost(response),
+                        "timestamp": time.time(), "actions": [], "action_executed": False,
+                        "reasoning_loop": loop}
+                    raise LimitsExceeded(message, {
+                        "role": "exit", "content": "Native repeated reasoning loop detected",
+                        "extra": {"exit_status": "reasoning_loop", "submission": "",
+                                  "limit_reason": "native_reasoning_loop", "reasoning_loop": loop}})
+            return super()._parse_actions(response)
+
+        def inject_saved_response(self, response, cost, source_ref):
+            if hasattr(self, "_dycon_injection"):
+                raise ValueError("A candidate may only be injected once")
+            self._dycon_injection = (copy.deepcopy(response), cost, source_ref)
 
         def query(self, messages, **kwargs):
+            if hasattr(self, "_dycon_injection"):
+                from litellm import ModelResponse
+                response, cost, source_ref = self._dycon_injection
+                del self._dycon_injection
+                response = ModelResponse(**response)
+                try:
+                    actions = self._parse_actions(response)
+                except FormatError as error:
+                    for message in error.messages:
+                        message.setdefault("extra", {}).update(response=response.model_dump(mode="json"),
+                            cost=cost, continuation_source=source_ref)
+                    raise
+                message = response.choices[0].message.model_dump()
+                message["extra"] = {"actions": actions, "cost": cost,
+                    "response": response.model_dump(mode="json"), "continuation_source": source_ref}
+                return message
             from core.io import hash_json
             cancellation = (runtime or {}).get('cancellation')
             if cancellation is not None:
@@ -267,7 +340,7 @@ def make_model(cfg, deadline, capture_context=None, runtime=None, sample=None):
                     message = attach(super().query(request_messages, **kwargs))
                 check_capture(message)
                 return message
-            except FormatError as exc:
+            except (FormatError, LimitsExceeded) as exc:
                 for message in exc.messages:
                     if isinstance((message.get("extra") or {}).get("response"), dict):
                         attach(message)

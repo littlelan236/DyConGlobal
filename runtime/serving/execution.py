@@ -12,6 +12,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 
+def branch_admission_queue_capacity(parallel_options):
+    """Bound queued branch leases for bursty concurrent n-branch decisions."""
+    options = parallel_options or {}
+    branches = max(1, int(options.get('branch_count', 1)))
+    active = max(1, int(options.get('max_inflight_branches', 16)))
+    return max(128, active * 4, branches * active)
+
+
 class ExecutionLane:
     def __init__(self, name, workers, capacity):
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)

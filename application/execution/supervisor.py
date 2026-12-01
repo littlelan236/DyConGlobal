@@ -23,7 +23,7 @@ def _apply_open_file_limit(cfg):
     """Raise the supervisor soft FD limit and report effective bounds."""
     import resource
 
-    configured = int(cfg.get('execution', {}).get('supervisor_max_open_files', 1024))
+    configured = int(cfg.get('execution', {}).get('supervisor_max_open_files', 262144))
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if configured > hard:
         raise RuntimeError(
@@ -269,15 +269,14 @@ class ObservedChild:
 
 
 def reconcile_cancelled(root, run_id):
-    """Resume requested cancellation using durable identities and the original deadline."""
+    """Reconcile cancellation or a stopped child using durable process identities."""
     loaded = load_plan(root, run_id)
     run, cfg = loaded['run'], loaded['config']
     latest = run / 'execution/latest.json'
     if not latest.exists():
         return {'reconciled': False, 'reason': 'no_execution'}
     attempt = run / 'execution/attempts' / identifier(read_json(latest)['attempt'])
-    if request_for(run, attempt.name) is None:
-        return {'reconciled': False, 'reason': 'no_cancel_request'}
+    requested = request_for(run, attempt.name) is not None
     previous = read_json(attempt / 'supervisor.json')
     if matches(previous) and identity(previous['pid'])['state'] != 'Z':
         return {'reconciled': False, 'reason': 'supervisor_still_alive'}
@@ -286,6 +285,12 @@ def reconcile_cancelled(root, run_id):
         if matches(previous) and identity(previous['pid'])['state'] != 'Z':
             return {'reconciled': False, 'reason': 'supervisor_still_alive'}
         process = read_json(attempt / 'process.json')
+        if not requested:
+            if matches(process) and identity(process['pid'])['state'] != 'Z':
+                return {'reconciled': False, 'reason': 'child_still_alive'}
+            termination_path = attempt / 'termination.json'
+            if termination_path.exists() and read_json(termination_path).get('cleanup_complete'):
+                return {'reconciled': False, 'reason': 'cleanup_already_complete'}
         if process.get('pgid') != process['pid'] or process.get('sid') != process['pid']:
             raise RuntimeError('Legacy non-isolated execution requires explicit identity-aware recovery')
         history = attempt / 'supervisor-history' / (uuid4().hex + '.json')
@@ -325,6 +330,14 @@ def supervise(root, run_id, attempt_id):
             command.append('--check-only')
         for task_id in options['task_ids']:
             command.extend(('--task-id', task_id))
+        if loaded['plan']['operation'] == 'harness':
+            if options['check_only'] or options['task_ids']:
+                raise ValueError('Harness supervisor uses its frozen selection without rollout options')
+            request = read_json(run / 'harness/gold-plan.json')
+            if cfg.get('benchmark', {}).get('backend') != 'hero640' or request['mode'] != 'gold':
+                raise ValueError('Supervised task gold requires a prepared HERO harness run')
+            command = [sys.executable, '-m', 'core.cli', '--config', str(Path(root) / 'config.yaml'),
+                       'harness', 'run', run_id, request['eval_id'], '--gold']
         token = uuid4().hex
         write_json(attempt / 'control.json', {'token': token})
         (attempt / 'control.json').chmod(0o600)

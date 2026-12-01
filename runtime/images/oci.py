@@ -28,26 +28,26 @@ def blob_path(root: Path, digest: str) -> Path:
     return path
 
 
-def descriptor_graph(root: Path, descriptor: dict, *, deep=False, verified=None) -> list[dict]:
-    """Include indexes, all platform/attestation manifests, configs and layers."""
+def descriptor_graph(root: Path, descriptor: dict, *, deep=False, verified=None, validate=True) -> list[dict]:
+    """Walk the complete graph; import uses validate=False for traversal only."""
     seen = {}
     active = set()
     verified = set() if verified is None else verified
 
     def visit(item, document=False):
         digest, size = item["digest"], item["size"]
-        if not isinstance(size, int) or size < 0:
+        if validate and (not isinstance(size, int) or size < 0):
             raise ValueError("Invalid OCI descriptor size")
-        if digest in active:
+        if validate and digest in active:
             raise ValueError("Cyclic OCI descriptor graph")
         if digest in seen:
-            if seen[digest]["size"] != size:
+            if validate and seen[digest]["size"] != size:
                 raise ValueError("Conflicting OCI descriptor sizes")
             return
-        path = blob_path(root, digest)
-        if not path.is_file() or path.stat().st_size != size:
+        path = blob_path(root, digest) if validate else root / digest[7:]
+        if validate and (not path.is_file() or path.stat().st_size != size):
             raise FileNotFoundError(path)
-        if deep and digest not in verified:
+        if validate and deep and digest not in verified:
             if "sha256:" + sha256(path) != digest:
                 raise ValueError(f"Corrupt OCI blob: {path}")
             verified.add(digest)
@@ -57,20 +57,20 @@ def descriptor_graph(root: Path, descriptor: dict, *, deep=False, verified=None)
         active.add(digest)
         obj = json.loads(path.read_bytes())
         media_type = obj.get("mediaType") or item.get("mediaType")
-        if item.get("mediaType") and media_type != item["mediaType"]:
+        if validate and item.get("mediaType") and media_type != item["mediaType"]:
             raise ValueError("OCI descriptor media type mismatch")
-        if obj.get("schemaVersion") != 2:
+        if validate and obj.get("schemaVersion") != 2:
             raise ValueError("Only OCI/Docker schema 2 is supported")
-        if media_type in INDEX_TYPES:
-            if not obj.get("manifests"):
+        if media_type in INDEX_TYPES or (not validate and "manifests" in obj):
+            if validate and not obj.get("manifests"):
                 raise ValueError("Empty OCI index")
             for child in obj["manifests"]:
                 visit(child, document=True)
-        elif media_type in MANIFEST_TYPES:
+        elif media_type in MANIFEST_TYPES or (not validate and "config" in obj):
             visit(obj["config"])
             for layer in obj["layers"]:
                 visit(layer)
-        else:
+        elif validate:
             raise ValueError(f"Unsupported image media type: {media_type}")
         active.remove(digest)
 

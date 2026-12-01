@@ -147,6 +147,34 @@ class Catalog:
                 keys.append(key)
         return keys
 
+    def refresh_task_environments(self, rows):
+        """Refresh image/runtime metadata without changing task identity or payload."""
+        prepared = [Task.model_validate(row).model_dump() for row in rows]
+        changed = []
+        environment_fields = ("nas_image", "image_name", "environment_overrides")
+        with self.transaction() as data:
+            for incoming in prepared:
+                identity = (incoming["benchmark"], incoming["revision"], incoming["instance_id"])
+                key = hash_json({"benchmark": identity[0], "revision": identity[1], "instance_id": identity[2]})
+                current = data["tasks"].get(key)
+                if current is None:
+                    raise ValueError(f"Cannot refresh environment for unregistered task: {identity[2]}")
+                if (current["benchmark"], current["revision"], current["instance_id"]) != identity:
+                    raise ValueError(f"Task identity changed during environment refresh: {identity[2]}")
+                if current["partition"] != incoming["partition"]:
+                    raise ValueError(f"Task partition changed during environment refresh: {identity[2]}")
+                target = data["tasks"][key]["instance"]
+                source = incoming["instance"]
+                before = {field: target.get(field) for field in environment_fields}
+                for field in environment_fields:
+                    if field in source:
+                        target[field] = copy.deepcopy(source[field])
+                    else:
+                        target.pop(field, None)
+                if before != {field: target.get(field) for field in environment_fields}:
+                    changed.append(identity[2])
+        return {"tasks": len(prepared), "updated": len(changed), "instance_ids": changed}
+
     def verify(self):
         data = self.read()
         return {"revision": data["catalog_revision"], "tasks": len(data["tasks"]), "verified": True}

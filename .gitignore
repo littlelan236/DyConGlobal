@@ -68,6 +68,9 @@ desktop.ini
 *.zip
 *.zst
 
+# Generated SWE-bench verifier resource publications (not repair profiles)
+/runtime/resources/swebench-verifier-assets-*/
+
 # FSDP checkpoint shards and host-specific profiling output
 *.distcp
 /RL/memory-traces/
@@ -280,3 +283,22 @@ events.out.tfevents.*
 /config.bootstrap-*.yaml
 /experiment-configs/*-gpu[0-9]*.yaml
 /experiment-configs/*-train[0-9]*-rollout[0-9]*.yaml
+# Downloaded SWE-bench task runtime assets; container policy code stays visible
+/runtime/resources/swebench-ghostscript-*/
+/runtime/resources/swebench-historical-python/
+/runtime/resources/swebench-requests-ca-*/
+/runtime/resources/swebench-sphinx-*-archive/
+
+# Machine-local rollout launch configurations
+/run-launch-*.yaml
+/run-launch-*.yml
+
+# Legacy one-off source patch helper; maintained changes belong in modules
+/patch_remote.py
+
+# Published HERO dataset metadata and isolated upstream evaluator sources
+/catalog/hero/
+/runtime/harnesses/
+
+# Generated SWE-bench verifier resources; repair policy source stays tracked
+/runtime/resources/swebench-verifier-assets-*/

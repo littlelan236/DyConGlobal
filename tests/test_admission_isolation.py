@@ -10,6 +10,12 @@ import numpy as np
 import pytest
 
 from runtime.serving.parallel import ScoringBroker
+from runtime.serving.execution import branch_admission_queue_capacity
+
+
+def test_branch_admission_capacity_covers_concurrent_32_branch_bursts():
+    assert branch_admission_queue_capacity({"branch_count": 32, "max_inflight_branches": 28}) == 896
+    assert branch_admission_queue_capacity({"branch_count": 1, "max_inflight_branches": 16}) == 128
 
 
 def broker_fixture(monkeypatch, *, dynamic=True):
