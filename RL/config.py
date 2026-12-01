@@ -163,6 +163,9 @@ class Memory(Strict):
     profile_first_update: bool = False
     auto_offload: "AutoOffload" = Field(default_factory=lambda: AutoOffload())
     oom_retry: "OOMRetry" = Field(default_factory=lambda: OOMRetry())
+    # None preserves the legacy behavior; when supplied, baseline trace retries
+    # are independent from whole-update retries.
+    trace_oom_retry: "OOMRetry | None" = None
     memory_telemetry: "MemoryTelemetry" = Field(default_factory=lambda: MemoryTelemetry())
     host_offload: HostOffload = Field(default_factory=HostOffload)
     memory_pressure: MemoryPressure = Field(default_factory=MemoryPressure)
@@ -466,6 +469,11 @@ class OfflineBaseline(Strict):
     epochs: PositiveInt = 1
     dataset: str
     advantage_mode: Literal["direct", "task_grpo"] = "direct"
+    task_grpo_normalize_std: bool = True
+    task_schedule: Literal["stable_hash_v1", "prefix_length_pool128_v1"] = "stable_hash_v1"
+    trace_schedule: Literal["ordinal_mod_v1", "length_lpt_v1"] = "ordinal_mod_v1"
+    loop_reward: Annotated[float, Field(lt=0, allow_inf_nan=False)] = -2.0
+    limits_exceeded_reward: Annotated[float, Field(lt=0, allow_inf_nan=False)] = -2.0
     seed: int = 0
     tasks_per_update: PositiveInt = 4
     trajectories_per_task: PositiveInt = 8
@@ -1025,6 +1033,10 @@ def memory_contract(memory):
     for name in ("auto_offload", "oom_retry", "memory_telemetry", "host_offload", "memory_pressure", "adam_moment_offload"):
         if getattr(memory, name) == getattr(defaults, name):
             result.pop(name, None)
+    # Preserve historical schedule contracts until trace retry behavior is
+    # explicitly selected independently from whole-update retries.
+    if memory.trace_oom_retry is None:
+        result.pop("trace_oom_retry", None)
     if memory.shared_trace_host_budget_gib is None:
         result.pop("shared_trace_host_budget_gib")
     if not memory.offload_host_reserve_gib:

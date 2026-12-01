@@ -689,7 +689,7 @@ def main(argv=None):
     p.add_argument("--dataset-id", required=True)
     p.add_argument("--task-partitions", required=True, type=Path)
     a = parser.parse_args(argv)
-    if a.command in {"rl-gradient-compare", "rl-status", "rl-tensorboard", "rl-advantages", "rl-train", "rl-prepare-key-steps", "rl-prepare-baseline", "rl-prepare-baseline-stats", "rl-export", "rl-probe", "lora-export", "lora-train", "lora-prepare", "lora-status", "lora-tensorboard", "lora-advantages", "lora-memory", "lora-probe", "lora-probe-plot"} or (a.command == "artifact" and a.scope in {"lora-attempt", "rl-full-attempt"}):
+    if a.command in {"rl-gradient-compare", "rl-status", "rl-tensorboard", "rl-advantages", "rl-train", "rl-prepare-key-steps", "rl-prepare-baseline", "rl-prepare-baseline-stats", "rl-prepare-baseline-view", "rl-prepare-baseline-loop-evidence", "rl-export", "rl-probe", "lora-export", "lora-train", "lora-prepare", "lora-status", "lora-tensorboard", "lora-advantages", "lora-memory", "lora-probe", "lora-probe-plot"} or (a.command == "artifact" and a.scope in {"lora-attempt", "rl-full-attempt"}):
         if a.set or a.analysis_run_id:
             parser.error("LoRA uses an independent training YAML; do not pass --set or --run-id")
         from RL.cli import execute as execute_lora

@@ -302,6 +302,8 @@ def train_grpo(model, groups, objective_callback, optimizer, scheduler, *,
                on_stage=None, parallel=None, memory_controller=None, on_attempt_abort=None, baseline=None):
     """Whole-group local attempts, Gloo acknowledgement, then one committed update."""
     if max_epochs != 1: raise ValueError("offline GRPO supports exactly one epoch")
+    import traceback
+    from RL.memory import is_cuda_oom
     from RL.grpo.groups import iter_group_batches
     def stage(name, **fields):
         if on_stage:
@@ -361,7 +363,10 @@ def train_grpo(model, groups, objective_callback, optimizer, scheduler, *,
             buffers = {name: value.detach().clone() for name, value in model.named_buffers()} if retry_limit else None
             failed_seconds = 0.
             for attempt in range(retry_limit + 1):
-                if attempt: memory.retry(window, global_step=state["global_step"], attempt_id=attempt)
+                if attempt:
+                    memory.retry(window, global_step=state["global_step"], attempt_id=attempt)
+                    if baseline is not None:
+                        memory.last_decision["attention"] = "chunked_causal_sdpa_for_long_traces"
                 attempt_rng = (capture_rng() if baseline is not None and baseline.replay_kl
                                and step % baseline.attribution_every == 0 else None)
                 local = _grpo_local_attempt(model, window, objective_callback, parameters,
@@ -386,16 +391,28 @@ def train_grpo(model, groups, objective_callback, optimizer, scheduler, *,
                             finally:
                                 restore_rng(after_rng)
                         local["baseline"], local["baseline_cursor"], local["attribution"] = baseline(
-                            state, parallel, replay_kl=replay_kl)
+                            state, parallel, replay_kl=replay_kl, oom_replay=bool(attempt))
                     except Exception as exc:
-                        retryable = isinstance(exc, torch.cuda.OutOfMemoryError) and retry_limit
-                        local["status"] = {"state": "CUDA_OOM" if retryable else "FATAL",
+                        oom = is_cuda_oom(exc)
+                        trace = ({key: memory.fields[key] for key in (
+                            "online_row", "online_rows_total", "online_source", "task_id", "trajectory_id",
+                            "input_tokens", "completion_tokens") if key in memory.fields} if memory else {})
+                        local["status"] = {"state": "CUDA_OOM" if oom else "FATAL",
                                            "phase": "offline_baseline", "error": str(exc),
-                                           "error_type": type(exc).__name__}
+                                           "error_type": type(exc).__name__, "trace": trace,
+                                           "traceback": traceback.format_exc()[-16384:]}
+                        if memory and oom:
+                            memory.oom(f"{type(exc).__name__}: {exc}", phase="offline_baseline")
                 if memory: memory.pause()
                 status = {**local["status"], "rank": parallel.rank if parallel else 0,
                           "memory": memory.logger.memory() if memory else None,
                           "offload_metrics": memory.offload_metrics() if memory else None}
+                # Release failed traces before waiting for peers that may need
+                # the same shared host admission capacity to finish their work.
+                cleanup = None
+                if status["state"] != "OK":
+                    cleanup = _rollback_grpo(model, objective_callback, optimizer, buffers,
+                                             on_attempt_abort, memory)
                 statuses = parallel.control_step(step, attempt, "compute_result", status) if parallel else [status]
                 if memory: memory.result(statuses)
                 errors = [peer for peer in statuses if peer["state"] != "OK"]
@@ -404,8 +421,9 @@ def train_grpo(model, groups, objective_callback, optimizer, scheduler, *,
                 # Discard successful local rows as well when another rank failed.
                 del local
                 if memory: memory.cleanup(before=True, statuses=statuses)
-                cleanup = _rollback_grpo(model, objective_callback, optimizer, buffers,
-                                         on_attempt_abort, memory)
+                if cleanup is None:
+                    cleanup = _rollback_grpo(model, objective_callback, optimizer, buffers,
+                                             on_attempt_abort, memory)
                 cleanups = parallel.control_step(step, attempt, "cleanup", cleanup) if parallel else [cleanup]
                 if memory: memory.cleanup(before=False, statuses=cleanups)
                 fatals = [peer for peer in statuses + cleanups if peer["state"] == "FATAL"]
@@ -450,6 +468,12 @@ def train_grpo(model, groups, objective_callback, optimizer, scheduler, *,
                     peer["source_compute_seconds"].get("baseline", 0.) for peer in peers]
                 baseline_metrics["loss"] = sum(peer["loss"] for peer in peers)
                 baseline_metrics["token_count"] = sum(peer["token_count"] for peer in peers)
+                baseline_metrics["trace_oom_retries"] = sum(
+                    peer.get("trace_oom_retries", 0) for peer in peers)
+                baseline_metrics["skipped_oom_traces"] = [
+                    {**trace, "rank": rank}
+                    for rank, peer in enumerate(peers)
+                    for trace in peer.get("skipped_oom_traces", ())]
                 loss_value = loss_value * baseline_metrics["dycon_weight"] + baseline_metrics["loss"]
             for parameter in parameters:
                 if parameter.grad is not None and not torch.isfinite(parameter.grad).all():

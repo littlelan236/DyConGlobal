@@ -586,13 +586,67 @@ def online_selected_logprobs(model, tensors, block_size=16):
     return selected_logprobs(outputs.logits, tensors["input_ids"], tensors["labels"], tensors["loss_mask"])
 
 
+def _online_trace_backward(updater, row, coefficient, attribution, ordinal, attempt):
+    """Run one trace attempt and return scalar evidence, never a live graph."""
+    import torch
+    from contextlib import nullcontext
+    current = mask = tensors = loss = terms = reference = None
+    try:
+        device = next(updater.model.parameters()).device
+        tensors = collate_rows([row], device=device)
+        needs_reference = updater.kl_beta and (updater.kl_reference_mode == "recompute"
+                                               or tensors["kl_reference_logprobs"] is None)
+        if needs_reference and updater.reference_scorer is None:
+            raise ValueError("Frozen KL reference scorer is required")
+        if needs_reference:
+            updater._stage("online_reference_forward")
+            with torch.no_grad():
+                reference = updater.reference_scorer(tensors)
+            if reference.requires_grad:
+                raise RuntimeError("KL reference must not require gradients")
+            tensors["kl_reference_logprobs"] = reference.detach()
+        # The full trace context stays in this graph; only its completion mask is supervised.
+        updater._stage("online_policy_forward")
+        offloader = updater.activation_offloader
+        with offloader.context() if offloader is not None and offloader.enabled else nullcontext():
+            current, mask = online_selected_logprobs(
+                updater.model, tensors, block_size=updater.settings.memory.loss_chunk_tokens
+                if hasattr(updater.settings, "memory") else 16)
+        unit_mass = SourceMass(1.0, 0.0) if row.source == "dycon" else SourceMass(0.0, 1.0)
+        terms = {}
+        loss, local = online_torch_objective(
+            current, tensors["rollout_logprobs"], tensors["kl_reference_logprobs"],
+            torch.tensor([row.advantage], device=device), mask, [row.source],
+            {row.source: [[0]]}, source_mass=unit_mass,
+            clip_epsilon=updater.clip_epsilon, kl_beta=updater.kl_beta,
+            k3_cap=updater.k3_cap, differentiable_terms=terms)
+        updater._stage("online_row_backward", online_row=ordinal, trace_attempt=attempt)
+        if attribution is None:
+            (loss * coefficient).backward()
+        else:
+            attribution.backward(loss * coefficient, row.source,
+                                 terms["weighted_kl"] * coefficient if updater.kl_beta else None)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        return {"state": "OK", "loss": local["loss"],
+                "source_losses": local["source_losses"], "source_k3": local["source_k3"],
+                "ratio_mean": local["ratio_mean"], "token_count": local["token_count"]}
+    except BaseException as exc:
+        from RL.memory import is_cuda_oom
+        return {"state": "CUDA_OOM" if is_cuda_oom(exc) else "FATAL",
+                "error": str(exc)[:16384], "error_type": type(exc).__name__}
+    finally:
+        current = mask = tensors = loss = terms = reference = None
+
+
 class TorchOnlineUpdater:
     """Whole-training-unit LoRA updater with optional SUM data parallelism."""
     def __init__(self, model, settings, *, source_mass: SourceMass, kl_beta: float = 0.0,
                  clip_epsilon: float = 0.1, k3_cap: float | None = None, reference_scorer=None,
                  on_stage=None, baseline_training_mode="agent_step", max_trace_input_tokens=32768,
                  optimizer_pair=None, activation_offloader=None, max_trace_completion_tokens=None,
-                 kl_reference_mode="legacy"):
+                 kl_reference_mode="legacy", memory_controller=None,
+                 trace_retry_attention_factory=None, trace_schedule="ordinal_mod_v1"):
         from RL.training import optimizer_and_scheduler
         self.model = model
         self.settings = settings
@@ -613,6 +667,11 @@ class TorchOnlineUpdater:
         self.baseline_training_mode = baseline_training_mode
         self.max_trace_input_tokens = max_trace_input_tokens
         self.max_trace_completion_tokens = max_trace_completion_tokens
+        self.memory_controller = memory_controller
+        self.trace_retry_attention_factory = trace_retry_attention_factory
+        from RL.grpo.schedule import assign_units
+        assign_units([], 1, algorithm=trace_schedule)
+        self.trace_schedule = trace_schedule
 
     def _stage(self, name, **fields):
         if self.on_stage is not None:
@@ -713,9 +772,43 @@ class TorchOnlineUpdater:
         metrics["trace_build_seconds"] = build_seconds
         metrics["original_row_count"] = len(original_rows)
         metrics["source_compute_seconds"] = {}
+        from RL.grpo.schedule import assign_units, trace_cost
+        world_size = parallel.world_size if parallel else 1
+        costs = [trace_cost(len(row.input_token_ids), len(row.completion_token_ids))
+                 if coefficient else 0. for row, coefficient in zip(rows, masses)]
+        owners = assign_units(costs, world_size, algorithm=self.trace_schedule)
+        metrics["trace_schedule"] = {
+            "version": self.trace_schedule,
+            "cost_model": "input_plus_attention_square_plus_supervision_v1",
+            "rank_unit_counts": [sum(owner == rank and bool(mass) for owner, mass in zip(owners, masses))
+                                 for rank in range(world_size)],
+            "rank_supervised_tokens": [sum(len(row.completion_token_ids) for row, owner, mass in
+                zip(rows, owners, masses) if owner == rank and mass) for rank in range(world_size)],
+            "rank_estimated_costs": [sum(cost for cost, owner in zip(costs, owners) if owner == rank)
+                                     for rank in range(world_size)]}
         ratio_sum = 0.0
-        for ordinal, (row, coefficient) in enumerate(zip(rows, masses)):
-            if not coefficient or (parallel and ordinal % parallel.world_size != parallel.rank):
+        # OOM exhaustion skips the current trace even when its retry count is
+        # zero, so its partial gradients must always be isolated and discardable.
+        isolate_trace_gradients = True
+        # Keep pre-existing DyCon gradients on CPU while each baseline trace is
+        # isolated. This avoids a second full GPU gradient set and lets a failed
+        # trace discard only its own partial gradient.
+        parameters = [p for p in self.model.parameters() if p.requires_grad]
+        accumulated = None
+        if isolate_trace_gradients:
+            accumulated = [p.grad.detach().to("cpu") if p.grad is not None else None
+                           for p in parameters]
+            for parameter in parameters:
+                parameter.grad = None
+        from RL.training import capture_rng, restore_rng
+        from contextlib import nullcontext
+        trace_retries = 0
+        trace_failures = []
+        execution_order = (sorted(range(len(rows)), key=lambda i: (-costs[i], i))
+                           if self.trace_schedule == "length_lpt_v1" else range(len(rows)))
+        for ordinal in execution_order:
+            row, coefficient = rows[ordinal], masses[ordinal]
+            if not coefficient or (parallel and owners[ordinal] != parallel.rank):
                 continue
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -725,58 +818,122 @@ class TorchOnlineUpdater:
                         online_source=row.source, input_tokens=len(row.input_token_ids),
                         task_id=row.task_id, trajectory_id=row.trajectory_id,
                         completion_tokens=len(row.completion_token_ids))
-            from contextlib import nullcontext
-
             offloader = self.activation_offloader
-            scope = (offloader.trace_scope(len(row.input_token_ids), self._stage)
-                     if offloader is not None and offloader.trace_admission is not None else nullcontext())
-            with scope:
-                tensors = collate_rows([row], device=device)
-                needs_reference = self.kl_beta and (self.kl_reference_mode == "recompute"
-                                                   or tensors["kl_reference_logprobs"] is None)
-                if needs_reference and self.reference_scorer is None:
-                    raise ValueError("Frozen KL reference scorer is required")
-                if needs_reference:
-                    self._stage("online_reference_forward")
+            trace_rng = capture_rng()
+            buffers = {name: value.detach().cpu().clone()
+                       for name, value in self.model.named_buffers()}
+            retry_limit = (getattr(self.memory_controller, "max_trace_retries",
+                                   self.memory_controller.max_retries)
+                           if self.memory_controller else 0)
+            success = None
+            for trace_attempt in range(retry_limit + 1):
+                if trace_attempt:
+                    restore_rng(trace_rng)
+                    modules = dict(self.model.named_modules())
                     with torch.no_grad():
-                        reference = self.reference_scorer(tensors)
-                    if reference.requires_grad:
-                        raise RuntimeError("KL reference must not require gradients")
-                    tensors["kl_reference_logprobs"] = reference.detach()
-                # Full historical context stays in the autograd graph. Each row is
-                # an agent-step completion, never an independently detached suffix.
-                self._stage("online_policy_forward")
-                with offloader.context() if offloader is not None and offloader.enabled else nullcontext():
-                    current, mask = online_selected_logprobs(
-                        self.model, tensors, block_size=self.settings.memory.loss_chunk_tokens
-                        if hasattr(self.settings, "memory") else 16)
-                unit_mass = SourceMass(1.0, 0.0) if row.source == "dycon" else SourceMass(0.0, 1.0)
-                terms = {}
-                loss, local = online_torch_objective(
-                    current, tensors["rollout_logprobs"], tensors["kl_reference_logprobs"],
-                    torch.tensor([row.advantage], device=device), mask, [row.source],
-                    {row.source: [[0]]}, source_mass=unit_mass,
-                    clip_epsilon=self.clip_epsilon, kl_beta=self.kl_beta, k3_cap=self.k3_cap,
-                    differentiable_terms=terms)
-                self._stage("online_row_backward", online_row=ordinal)
-                if attribution is None:
-                    (loss * coefficient).backward()
-                else:
-                    attribution.backward(loss * coefficient, row.source,
-                                         terms["weighted_kl"] * coefficient if self.kl_beta else None)
+                        for name, value in buffers.items():
+                            owner, _, leaf = name.rpartition(".")
+                            modules[owner]._buffers[leaf].copy_(value.to(modules[owner]._buffers[leaf].device))
+                    if self.memory_controller is not None:
+                        self.memory_controller.retry(batch, global_step=step,
+                                                     attempt_id=trace_attempt)
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    self._stage("online_trace_retry_start", online_row=ordinal,
+                                trace_attempt=trace_attempt, task_id=row.task_id,
+                                trajectory_id=row.trajectory_id,
+                                input_tokens=len(row.input_token_ids),
+                                completion_tokens=len(row.completion_token_ids))
+                saved_attribution = attribution.buffers if isolate_trace_gradients and attribution is not None else None
+                trial_attribution = None
+                if saved_attribution is not None:
+                    trial_attribution = {name: (value if name == "dycon" else {})
+                                         for name, value in saved_attribution.items()}
+                    attribution.buffers = trial_attribution
+                attention = (self.trace_retry_attention_factory() if trace_attempt and
+                             self.trace_retry_attention_factory is not None else nullcontext())
+                scope = (offloader.trace_scope(len(row.input_token_ids), self._stage)
+                         if offloader is not None and offloader.trace_admission is not None else nullcontext())
+                with scope, attention:
+                    outcome = _online_trace_backward(self, row, coefficient, attribution,
+                                                     ordinal, trace_attempt)
+                if saved_attribution is not None:
+                    attribution.buffers = saved_attribution
+                if outcome["state"] == "OK":
+                    success = outcome
+                    if saved_attribution is not None:
+                        for name, values in trial_attribution.items():
+                            if name != "dycon":
+                                for index, value in values.items():
+                                    attribution._add(name, index, value)
+                    break
+                if isolate_trace_gradients:
+                    for parameter in parameters:
+                        parameter.grad = None
+                if outcome["state"] != "CUDA_OOM":
+                    raise RuntimeError(f"Baseline trace failed ({outcome['error_type']}): {outcome['error']}")
+                if self.memory_controller is not None:
+                    self.memory_controller.oom(outcome["error"], phase="offline_baseline_trace")
+                if trace_attempt >= retry_limit:
+                    failure = {"online_row": ordinal, "task_id": row.task_id,
+                               "trajectory_id": row.trajectory_id,
+                               "input_tokens": len(row.input_token_ids),
+                               "completion_tokens": len(row.completion_token_ids),
+                               "retry_count": trace_attempt,
+                               "attempt_count": trace_attempt + 1,
+                               "error": outcome["error"]}
+                    trace_failures.append(failure)
+                    if self.memory_controller is not None:
+                        self.memory_controller.logger.write(event="trace_skipped_after_oom_retries",
+                            phase="offline_baseline_trace", **self.memory_controller.context, **failure)
+                    # Keep the row's original coefficient out of the update.
+                    # Other traces retain their precomputed weights; no
+                    # renormalization occurs after a skip.
+                    success = None
+                    break
+                trace_retries += 1
+                if self.memory_controller is not None:
+                    self.memory_controller.logger.write(event="trace_retry_start",
+                        phase="offline_baseline_trace", **self.memory_controller.context,
+                        online_row=ordinal, task_id=row.task_id,
+                        trajectory_id=row.trajectory_id,
+                        input_tokens=len(row.input_token_ids),
+                        completion_tokens=len(row.completion_token_ids),
+                        trace_attempt=trace_attempt + 1,
+                        attention=("chunked_causal_sdpa" if self.trace_retry_attention_factory else "unchanged"))
+                import gc
+                gc.collect()
                 if device.type == "cuda":
-                    torch.cuda.synchronize(device)
-                self._stage("online_row_done", online_row=ordinal)
-                metrics["source_compute_seconds"][row.source] = metrics["source_compute_seconds"].get(row.source, 0.) + time.monotonic() - row_started
-                metrics["loss"] += coefficient * local["loss"]
-                mass = alpha if row.source == "dycon" else beta
-                for field in ("source_losses", "source_k3"):
-                    metrics[field][row.source] = metrics[field].get(row.source, 0.0) + coefficient / mass * local[field][row.source]
-                ratio_sum += local["ratio_mean"] * local["token_count"]
-                metrics["token_count"] += local["token_count"]
-                del current, mask, tensors, loss, terms
-                if offloader is not None and offloader.enabled:
+                    torch.cuda.empty_cache()
+                if offloader is not None:
                     offloader.reclaim_completed()
+            if success is None:
+                continue
+            if isolate_trace_gradients:
+                for index, parameter in enumerate(parameters):
+                    if parameter.grad is not None:
+                        value = parameter.grad.detach().to("cpu")
+                        if accumulated[index] is None:
+                            accumulated[index] = value
+                        else:
+                            accumulated[index].add_(value)
+                    parameter.grad = None
+            self._stage("online_row_done", online_row=ordinal)
+            metrics["source_compute_seconds"][row.source] = metrics["source_compute_seconds"].get(row.source, 0.) + time.monotonic() - row_started
+            metrics["loss"] += coefficient * success["loss"]
+            mass = alpha if row.source == "dycon" else beta
+            for field in ("source_losses", "source_k3"):
+                metrics[field][row.source] = metrics[field].get(row.source, 0.0) + coefficient / mass * success[field][row.source]
+            ratio_sum += success["ratio_mean"] * success["token_count"]
+            metrics["token_count"] += success["token_count"]
+            del success
+            if offloader is not None and offloader.enabled:
+                offloader.reclaim_completed()
+        if isolate_trace_gradients:
+            for parameter, gradient in zip(parameters, accumulated):
+                parameter.grad = None if gradient is None else gradient.to(device=parameter.device)
+        metrics["trace_oom_retries"] = trace_retries
+        metrics["skipped_oom_traces"] = trace_failures
         return rows, metrics, ratio_sum
 
 

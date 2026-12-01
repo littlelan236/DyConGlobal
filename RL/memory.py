@@ -543,8 +543,15 @@ class BoundaryOffload:
 
 
 def is_cuda_oom(exc):
-    """Only the explicit CUDA allocation exception is recoverable."""
-    return isinstance(exc, torch.OutOfMemoryError)
+    """Recognize explicit PyTorch and Triton CUDA allocation failures."""
+    if isinstance(exc, torch.OutOfMemoryError):
+        return True
+    # Triton reports CUDA driver allocation failures as a plain RuntimeError.
+    # Match its explicit first-line signature; unrelated runtime/CPU failures
+    # must retain their fatal classification.
+    return (isinstance(exc, RuntimeError) and
+            str(exc).strip().split("\n", 1)[0].strip() ==
+            "Triton Error [CUDA]: out of memory")
 
 
 class MemoryEventLogger:
@@ -609,6 +616,9 @@ class MemoryController:
         self.max_retries = memory.oom_retry.max_retries if memory.oom_retry.enabled else 0
         if self.mode == "memory_pressure":
             self.max_retries = memory.memory_pressure.max_retries if memory.oom_retry.enabled else 0
+        trace_retry = memory.trace_oom_retry
+        self.max_trace_retries = (self.max_retries if trace_retry is None else
+                                  trace_retry.max_retries if trace_retry.enabled else 0)
         self.logger = MemoryEventLogger(directory, attempt_id=config.run.attempt_id, rank=rank,
             world_size=world_size, physical_gpu=physical_gpu, device=device,
             enabled=memory.memory_telemetry.enabled)
@@ -660,7 +670,10 @@ class MemoryController:
         return self.last_decision
 
     def retry_limit(self, decision):
-        return self.max_retries if decision["mode"] in {"none", "memory_pressure"} else 0
+        # An offloaded window can still exhaust an operator's CUDA workspace.
+        # Baseline replay also changes the attention implementation, so boundary
+        # offload is not a reason to suppress the configured recovery attempt.
+        return self.max_retries
 
     def safe_boundary(self):
         if self.offloader is not None and hasattr(self.offloader, "safe_boundary"):
@@ -702,6 +715,9 @@ class MemoryController:
             record = self.records.setdefault(key, {"phase": self.phase_name, **self.fields,
                                                    "seconds": 0., "samples": 0,
                                                    "peak_allocated_bytes": 0, "peak_reserved_bytes": 0})
+            # Timings aggregate, but identity must describe the most recent unit,
+            # including the trace that failed rather than the first one sampled.
+            record.update(self.fields)
             record["seconds"] += time.monotonic() - self.phase_started
             record["samples"] += 1
             for metric in self.peaks: record[metric] = max(record[metric], sample.get(metric, 0))
@@ -748,9 +764,10 @@ class MemoryController:
     def oom(self, error, *, phase):
         # Sample before resetting peaks or collecting garbage. The failed requested
         # allocation is only available in the preserved original error text.
-        self.logger.write(event="oom", phase=phase, **self.context, **self.logger.memory(),
-                          **self.fields, error=error, allocation_parse="best_effort_original_text_only",
-                          offload=self.last_decision)
+        fields = {**self.context, **self.logger.memory(), **self.fields,
+                  "error": error, "allocation_parse": "best_effort_original_text_only",
+                  "offload": self.last_decision}
+        self.logger.write(event="oom", phase=phase, **fields)
 
     def cleanup(self, *, before, statuses):
         self.logger.write(event="oom_cleanup", phase="oom_cleanup", **self.context,

@@ -45,3 +45,28 @@ def order_groups(items, *, seed, batch_size, algorithm=LENGTH_SHUFFLE, prompt_le
         pending = pending[full:]
     rng.shuffle(windows)
     return [item for window in windows for item in window] + pending
+
+
+def assign_units(costs, world_size, *, algorithm="ordinal_mod_v1"):
+    """Deterministic LPT placement; return owners without changing unit masses."""
+    import math
+    if world_size < 1 or any(not math.isfinite(c) or c < 0 for c in costs):
+        raise ValueError("invalid training unit costs or world size")
+    if algorithm == "ordinal_mod_v1":
+        owners = [i % world_size for i in range(len(costs))]
+    elif algorithm == "length_lpt_v1":
+        loads = [0.] * world_size
+        owners = [None] * len(costs)
+        for i in sorted(range(len(costs)), key=lambda i: (-costs[i], i)):
+            rank = min(range(world_size), key=lambda rank: (loads[rank], rank))
+            owners[i] = rank
+            loads[rank] += costs[i]
+    else:
+        raise ValueError("unsupported training unit schedule")
+    return owners
+
+
+def trace_cost(input_tokens, supervised_tokens):
+    # Linear/GDN/MLP work plus the eight full-attention layers' quadratic work.
+    # Tokens are a proxy, not a host-memory reservation or an OOM guarantee.
+    return input_tokens + input_tokens * input_tokens / 32768. + supervised_tokens

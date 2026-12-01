@@ -5,7 +5,7 @@ import os
 import shutil
 import tempfile
 
-from core.io import read_json, write_json, sha256, now
+from core.io import read_json, write_json, sha256, now, hash_json
 
 
 def merge_weight(weight, a, b, scale, dtype):
@@ -23,7 +23,7 @@ def merge_weight(weight, a, b, scale, dtype):
     return merged.contiguous()
 
 
-def export(root_config, *, checkpoint, base_model, output, dtype='float16', dry_run=False):
+def export(root_config, *, checkpoint, base_model, output, dtype='float16', dry_run=False, metadata_only=False):
     from RL.checkpoints import verify_checkpoint
     from RL.artifacts import base_identity, inventory
     from core.model_identity import register
@@ -32,10 +32,29 @@ def export(root_config, *, checkpoint, base_model, output, dtype='float16', dry_
     output = Path(output).absolute()
     if output.exists() or output.is_symlink():
         raise FileExistsError(f'Output already exists: {output}')
-    receipt = verify_checkpoint(checkpoint)
+    if metadata_only:
+        from RL.artifacts import read_receipt
+        receipt = read_receipt(checkpoint, 'lora-checkpoint-v1')
+        # Export needs adapter weights and their contract, not optimizer/cursor data.
+        for name in ('adapter/identity.json', 'adapter/adapter_config.json',
+                     'adapter/adapter_model.safetensors'):
+            record = receipt['files'].get(name)
+            path = checkpoint / name
+            if record is None or not path.is_file() or path.stat().st_size != record['bytes']:
+                raise ValueError(f'Checkpoint export file missing or size mismatch: {name}')
+        if checkpoint.name != f"step-{receipt['global_step']:06d}":
+            raise ValueError('Checkpoint step identity mismatch')
+    else:
+        receipt = verify_checkpoint(checkpoint)
     adapter = read_json(checkpoint / 'adapter/identity.json')
     settings = read_json(checkpoint / 'adapter/adapter_config.json')
-    identity = base_identity(base_model, root_config['project_root'], verify_content=True)
+    if metadata_only:
+        from core.model_identity import verify_model
+        identity = verify_model({'project_root': root_config['project_root'], 'model': {
+            'path': str(base_model), 'fingerprint': adapter['contract']['base_fingerprint'],
+            'served_name': base_model.name}}, deep=False)
+    else:
+        identity = base_identity(base_model, root_config['project_root'], verify_content=True)
     if identity['fingerprint'] != adapter['contract']['base_fingerprint']:
         raise ValueError('Checkpoint adapter belongs to a different base model')
     unsupported = ('fan_in_fan_out', 'modules_to_save', 'use_dora', 'use_rslora',
@@ -59,6 +78,7 @@ def export(root_config, *, checkpoint, base_model, output, dtype='float16', dry_
         'base_fingerprint': identity['fingerprint'], 'adapter_identity_sha256': sha256(checkpoint / 'adapter/identity.json'),
         'merge_compute_dtype': 'float32', 'output_dtype': dtype, 'device': 'cpu',
         'target_count': len(pairs), 'scale': settings['lora_alpha'] / settings['r'],
+        'metadata_only': metadata_only,
     }
     if dry_run:
         return {**metadata, 'dry_run': True, 'output': str(output)}
@@ -115,7 +135,7 @@ def export(root_config, *, checkpoint, base_model, output, dtype='float16', dry_
             config['text_config']['dtype'] = dtype
             config['text_config']['torch_dtype'] = dtype
         write_json(staging / 'config.json', config)
-        metadata['files'] = inventory(staging)
+        metadata['files'] = inventory(staging, verify_hashes=not metadata_only)
         write_json(staging / 'lora-export-receipt.json', metadata)
         if output.exists():
             raise FileExistsError(output)
@@ -123,7 +143,7 @@ def export(root_config, *, checkpoint, base_model, output, dtype='float16', dry_
     except BaseException:
         shutil.rmtree(staging)
         raise
-    fingerprint = register(root_config['project_root'], str(output))
+    fingerprint = hash_json(metadata) if metadata_only else register(root_config['project_root'], str(output))
     return {**{k: v for k, v in metadata.items() if k != 'files'},
             'output': str(output), 'fingerprint': fingerprint,
             'receipt': str(output / 'lora-export-receipt.json')}

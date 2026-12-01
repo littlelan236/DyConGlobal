@@ -9,7 +9,8 @@ pytestmark = pytest.mark.skipif(os.environ.get("DYCON_KL_REFERENCE_GPU") != "1",
 
 
 @pytest.mark.parametrize("shared_host", [False, True])
-def test_fla_dycon_prefix_and_baseline_trace_share_frozen_scorer(tmp_path, shared_host):
+@pytest.mark.parametrize("retry_attention", [False, True])
+def test_fla_dycon_prefix_and_baseline_trace_share_frozen_scorer(tmp_path, shared_host, retry_attention, monkeypatch):
     import torch
     from transformers import Qwen3_5ForConditionalGeneration
     from tests.lora_helpers import raw_model, LORA
@@ -86,9 +87,21 @@ def test_fla_dycon_prefix_and_baseline_trace_share_frozen_scorer(tmp_path, share
             kl_beta=.02, k3_cap=1., reference_scorer=scorer, kl_reference_mode="recompute",
             baseline_training_mode="prefix_trace", max_trace_input_tokens=None,
             max_trace_completion_tokens=4096, activation_offloader=offloader)
-        _, metrics, _ = updater.accumulate(
-            OnlineRolloutBatch(0, ("task",), "S0", "E0", baseline),
-            [1/6, 1/3], SourceMass(0.,1.), 0, attribution=None)
+        from contextlib import nullcontext
+        from RL import qwen_boundary
+        chunk_calls = []
+        original_chunk = qwen_boundary.chunked_causal_sdpa
+        def observe_chunk(*args, **kwargs):
+            chunk_calls.append(args[0].shape[-2])
+            return original_chunk(*args, **kwargs)
+        monkeypatch.setattr(qwen_boundary, "chunked_causal_sdpa", observe_chunk)
+        # A small query block exercises the production replay dispatch, including
+        # checkpoint recomputation and frozen scoring, without a long fixture.
+        with qwen_boundary.retry_chunked_attention(query_tokens=2) if retry_attention else nullcontext():
+            _, metrics, _ = updater.accumulate(
+                OnlineRolloutBatch(0, ("task",), "S0", "E0", baseline),
+                [1/6, 1/3], SourceMass(0.,1.), 0, attribution=None)
+        assert bool(chunk_calls) == retry_attention
         assert metrics["original_row_count"] == 2 and metrics["row_count"] == 1
         combined = [p.grad for p in model.parameters() if p.requires_grad]
         assert all(g is not None and torch.isfinite(g).all() for g in combined)

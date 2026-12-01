@@ -14,6 +14,11 @@ def register(subparsers):
     parser.add_argument("--failure-reward", type=float, default=-3.0)
     parser = subparsers.add_parser("rl-prepare-baseline-stats", help="Prepare offline baseline task reward statistics")
     parser.add_argument("--dataset", required=True)
+    parser = subparsers.add_parser("rl-prepare-baseline-view", help="Create an immutable loop-step baseline training view")
+    parser.add_argument("--view-config", required=True)
+    parser = subparsers.add_parser("rl-prepare-baseline-loop-evidence", help="Extract compact loop-step markers from original trajectories")
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--output", required=True)
     parser = subparsers.add_parser("rl-gradient-compare", help="Compare all full-policy reference/FLA gradients without updates")
     parser.add_argument("--comparison-config", required=True)
     parser.add_argument("--dry-run", action="store_true")
@@ -35,6 +40,7 @@ def register(subparsers):
     parser.add_argument("--output", required=True)
     parser.add_argument("--dtype", choices=["float16", "bfloat16"], default="float16")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--metadata-only", action="store_true", help="Check metadata/file sizes without full content hashes; use with model.verify_identity=false")
     from RL.probe import register as register_probe
     register_probe(subparsers)
     from RL.observability_cli import register
@@ -53,6 +59,15 @@ def register(subparsers):
 
 
 def execute(args, root_config):
+    if args.command == "rl-prepare-baseline-view":
+        from RL.baseline_views import prepare_view
+        from pathlib import Path
+        return prepare_view(root_config["project_root"], Path(root_config["project_root"]) / args.view_config)
+    if args.command == "rl-prepare-baseline-loop-evidence":
+        from RL.baseline_views import collect_loop_evidence
+        from pathlib import Path
+        root = Path(root_config["project_root"])
+        return collect_loop_evidence(root, root / args.dataset, root / args.output)
     if args.command == "rl-prepare-key-steps":
         from pathlib import Path
         from RL.key_steps import prepare
@@ -99,7 +114,7 @@ def execute(args, root_config):
     if args.command == "lora-export":
         from RL.export import export
         return export(root_config, checkpoint=args.checkpoint, base_model=args.base_model,
-                      output=args.output, dtype=args.dtype, dry_run=args.dry_run)
+                      output=args.output, dtype=args.dtype, dry_run=args.dry_run, metadata_only=args.metadata_only)
     if args.command == "lora-probe":
         from RL.probe import run
         return run(root_config, checkpoint=args.checkpoint, group_ids=args.group_id,

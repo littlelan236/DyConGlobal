@@ -150,6 +150,28 @@ def _read_shard(dataset, entry):
     return read_json(shard)
 
 
+def _training_rows(dataset, entry, manifest_version):
+    rows = tuple(_decode_rows(_read_shard(dataset, entry),
+                             entry.get("schema_version", manifest_version)))
+    view = entry.get("training_view")
+    if view is None:
+        return rows
+    selected = view.get("supervised_agent_steps")
+    if selected is not None:
+        if (not selected or any(type(step) is not int or step < 0 for step in selected)
+                or len(set(selected)) != len(selected)
+                or not set(selected).issubset({row.agent_step for row in rows})):
+            raise ValueError("Invalid baseline loop supervision steps")
+        rows = tuple(row for row in rows if row.agent_step in selected)
+    total = sum(len(row.completion_token_ids) for row in rows)
+    if total != entry["supervised_tokens"] or not total:
+        raise ValueError("Baseline training view token count changed")
+    reward = _finite_reward(entry["raw_reward"])
+    return tuple(replace(row, trajectory_token_count=total, advantage=reward,
+                         resolved=False if entry.get("failure") else row.resolved,
+                         reward_reason=entry.get("failure")) for row in rows)
+
+
 def _finite_reward(value):
     if type(value) not in {int, float} or not math.isfinite(value):
         raise ValueError("Offline baseline raw reward must be a finite number")
@@ -252,7 +274,7 @@ def _active_task_ids(stats):
     return {task for task, summary in stats["tasks"].items() if summary["std"] > 0.0}
 
 
-def _task_grpo_rows(rows, stats):
+def _task_grpo_rows(rows, stats, *, normalize_std=True):
     values = {}
     output = []
     for row in rows:
@@ -262,7 +284,9 @@ def _task_grpo_rows(rows, stats):
             raw = row.advantage
             if not any(reward == raw for reward, _ in task["histogram"]):
                 raise ValueError(f"Baseline reward differs from task statistics: {key}")
-            advantage = 0.0 if task["std"] == 0.0 else (raw - task["mean"]) / (task["std"] + TASK_GRPO_EPSILON)
+            centered = raw - task["mean"]
+            advantage = (0.0 if task["std"] == 0.0 else
+                         centered / (task["std"] + TASK_GRPO_EPSILON) if normalize_std else centered)
             values[key] = (raw, advantage)
         raw, advantage = values[key]
         if row.advantage != raw:
@@ -274,16 +298,24 @@ def _task_grpo_rows(rows, stats):
         "raw_reward_min": min(raw_rewards), "raw_reward_max": max(raw_rewards),
         "advantage_min": min(advantages), "advantage_max": max(advantages),
         "zero_advantage_trajectories": sum(value == 0.0 for value in advantages),
+        "task_grpo_normalize_std": normalize_std,
+        "advantage_scale_mode": "centered_std" if normalize_std else "centered",
+        "trajectory_values": [{"task": task, "trajectory": trajectory, "raw_reward": raw,
+                               "task_mean": stats["tasks"][task]["mean"],
+                               "task_std": stats["tasks"][task]["std"], "advantage": advantage}
+                              for (task, trajectory), (raw, advantage) in values.items()],
     }
 
 
 class BaselinePool:
-    def __init__(self, path, *, seed, n, m, coverage_window=10, targets=None, eligible_tasks=None):
+    def __init__(self, path, *, seed, n, m, coverage_window=10, targets=None, eligible_tasks=None,
+                 task_schedule="stable_hash_v1"):
         self.path = Path(path)
         self.manifest = read_json(self.path / "manifest.json")
         if self.manifest["schema_version"] not in {1, 2} or self.manifest["probability"] != "raw_t1":
             raise ValueError("Unsupported offline baseline manifest")
         self.seed, self.n, self.m = seed, n, m
+        self.task_schedule = task_schedule
         self.coverage_window = coverage_window
         self.targets = {key: count for key, count in (targets or {}).items() if count}
         self.tasks = {}
@@ -294,6 +326,10 @@ class BaselinePool:
             ids.add(entry["id"])
             if eligible_tasks is None or entry["task"] in eligible_tasks:
                 self.tasks.setdefault(entry["task"], []).append(entry)
+        from RL.grpo.schedule import trace_cost
+        self.task_costs = {task: max(trace_cost(entry.get("input_tokens_max", entry.get("tokens", 0)),
+                                               entry.get("supervised_tokens", entry.get("tokens", 0)))
+                                    for entry in entries) for task, entries in self.tasks.items()}
 
     def _order(self, values, key, cycle, lane):
         return sorted(values, key=lambda value: hash_json([self.seed, lane, cycle, key(value)]))
@@ -304,6 +340,10 @@ class BaselinePool:
         cycle, offset = cursor.get("cycle", 0), cursor.get("offset", 0)
         positions = dict(cursor.get("positions", {}))
         tasks = self._order(self.tasks, str, cycle, "task")
+        if self.task_schedule == "prefix_length_pool128_v1":
+            from RL.grpo.schedule import order_groups
+            tasks = order_groups(sorted(self.tasks), seed=self.seed + cycle, batch_size=self.n,
+                                 prompt_length=lambda task: self.task_costs[task])
         selected = tasks[offset:offset + self.n]
         rows, counts = [], Counter()
         coverage = {key: set(cursor.get("coverage", {}).get(key, [])) for key in self.targets}
@@ -325,8 +365,7 @@ class BaselinePool:
             positions[task] = ({"round": round_id + 1, "used": []} if len(used) == len(order)
                                else {"round": round_id, "used": sorted(used)})
             for entry in chosen:
-                rows.extend(_decode_rows(_read_shard(self.path, entry),
-                                         entry.get("schema_version", self.manifest["schema_version"])))
+                rows.extend(_training_rows(self.path, entry, self.manifest["schema_version"]))
                 status = entry["failure"]
                 counts[status or "normal"] += 1
                 if status in coverage and len(coverage[status]) < self.targets[status]:
@@ -345,9 +384,23 @@ class BaselinePool:
 def _binding_and_stats(settings, tokenizer_fingerprint):
     dataset = Path(settings.dataset)
     manifest, digest = _manifest_snapshot(dataset)
+    if manifest.get("view_version"):
+        view_config = manifest["view_config"]
+        for name in ("loop_reward", "limits_exceeded_reward"):
+            if getattr(settings, name) != view_config[name]:
+                raise ValueError(f"offline_baseline.{name} differs from sealed dataset view; "
+                                 "prepare a new baseline view with the requested reward")
     if any(entry["tokenizer"] != tokenizer_fingerprint for entry in manifest["entries"]):
         raise ValueError("Offline baseline tokenizer differs from training")
     binding_config = settings.model_dump(exclude={"dataset"})
+    # Default values preserve historical checkpoint contracts and sampling.
+    for key, default in (("task_grpo_normalize_std", True), ("task_schedule", "stable_hash_v1"),
+                         ("trace_schedule", "ordinal_mod_v1")):
+        if binding_config[key] == default:
+            binding_config.pop(key)
+    if not manifest.get("view_version"):
+        binding_config.pop("loop_reward")
+        binding_config.pop("limits_exceeded_reward")
     if settings.clip_epsilon == 0.1:
         binding_config.pop("clip_epsilon")
     if settings.max_trace_completion_tokens is None:
@@ -386,13 +439,17 @@ def build_updater(config, model, directory, contract, optimizer, scheduler, *, m
                         m=settings.trajectories_per_task, coverage_window=settings.coverage_window,
                         targets={"LimitsExceeded": settings.limits_exceeded_target,
                                  "reasoning_loop": settings.reasoning_loop_target},
-                        eligible_tasks=eligible_tasks)
+                        eligible_tasks=eligible_tasks, task_schedule=settings.task_schedule)
     scorer = (InitialPolicyScorer(model, Path(directory) / "grpo/reference/adapter",
                                   block_size=config.training.memory.loss_chunk_tokens)
               if settings.kl_beta and pool.tasks else None)
     source_mass = SourceMass(settings.dycon_weight, settings.baseline_weight)
     dycon_mass, baseline_mass = source_mass.normalized()
     offloader = memory_controller.offloader if memory_controller is not None else None
+    retry_attention_factory = None
+    if getattr(getattr(config, "model", None), "attention_backend", None) == "sdpa":
+        from RL.qwen_boundary import retry_chunked_attention
+        retry_attention_factory = retry_chunked_attention
     updater = TorchOnlineUpdater(model, config.training, source_mass=source_mass,
                                  kl_beta=settings.kl_beta, k3_cap=settings.k3_cap, reference_scorer=scorer,
                                  kl_reference_mode=computation(config),
@@ -402,6 +459,9 @@ def build_updater(config, model, directory, contract, optimizer, scheduler, *, m
                                  max_trace_completion_tokens=settings.max_trace_completion_tokens,
                                  optimizer_pair=(optimizer, scheduler),
                                  activation_offloader=offloader,
+                                 memory_controller=memory_controller,
+                                 trace_retry_attention_factory=retry_attention_factory,
+                                 trace_schedule=settings.trace_schedule,
                                  on_stage=on_stage or (memory_controller.phase if memory_controller is not None else None))
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
 
@@ -415,7 +475,8 @@ def build_updater(config, model, directory, contract, optimizer, scheduler, *, m
             return {"skipped": True, "advantage": {"mode": settings.advantage_mode,
                                                    "dataset_tasks_skipped_zero_advantage": skipped_tasks}}, cursor, None
         if task_stats is not None:
-            rows, counts["advantage"] = _task_grpo_rows(rows, task_stats)
+            rows, counts["advantage"] = _task_grpo_rows(
+                rows, task_stats, normalize_std=settings.task_grpo_normalize_std)
             counts["advantage"]["dataset_tasks_skipped_zero_advantage"] = skipped_tasks
         else:
             counts["advantage"] = {"mode": "direct"}
