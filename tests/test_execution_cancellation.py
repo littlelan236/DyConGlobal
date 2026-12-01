@@ -325,3 +325,36 @@ def test_cancel_in_startup_is_not_projected_as_generic_failure(cfg, monkeypatch)
     monkeypatch.setattr(runtime.serving.startup, 'check_tool_chain', stop)
     assert run_manifest(configured, run.name, resume=True, factory=factory, check_only=True) == {}
     assert read_json(run / 'status.json')['stage'] == 'cancelling'
+
+
+@pytest.mark.parametrize('child_alive,cleanup_complete,expected', [
+    (False, False, 'reconciled'), (True, False, 'child_still_alive'),
+    (False, True, 'cleanup_already_complete')])
+def test_reconcile_unrequested_exit_preserves_live_children_and_recovers_cleanup(
+        cfg, monkeypatch, child_alive, cleanup_complete, expected):
+    from application.execution import supervisor
+    from application.execution.status import reconcile_run
+    run = frozen_run(cfg)
+    attempt = run / 'execution/attempts/000'
+    write_json(run / 'execution/latest.json', {'attempt': '000'})
+    previous = {'pid': 900001, 'start_ticks': '1', 'pgid': 900001, 'sid': 900001}
+    child = {'pid': 900002, 'start_ticks': '2', 'pgid': 900002, 'sid': 900002}
+    write_json(attempt / 'supervisor.json', previous)
+    write_json(attempt / 'process.json', child)
+    write_json(attempt / 'termination.json', {'cleanup_complete': cleanup_complete})
+    write_json(attempt / 'exit.json', {'exit_code': -9})
+    monkeypatch.setattr(supervisor, 'matches', lambda record: child_alive and record == child)
+    monkeypatch.setattr(supervisor, 'identity', lambda pid: {'pid': pid, 'state': 'S'})
+    calls = []
+    def recover(observed, *args):
+        calls.append(observed.identity_record)
+        return observed.poll(), {'cleanup_complete': True, 'processes_stopped': True}
+    monkeypatch.setattr(supervisor, 'monitor_child', recover)
+    result = reconcile_run(cfg['project_root'], run.name)['cancellation']
+    assert result['reconciled'] == (expected == 'reconciled')
+    if expected == 'reconciled':
+        assert result['termination']['cleanup_complete'] and calls == [child]
+    else:
+        assert result['reason'] == expected and calls == []
+    assert read_json(attempt / 'exit.json')['exit_code'] == -9
+    assert not (run / 'execution/cancel-request.json').exists()
