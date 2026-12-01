@@ -75,3 +75,20 @@ def test_unlimited_capture_budget_can_revise_existing_run(cfg):
                   reason="Disable capture storage limit")
     value = load_plan(cfg["project_root"], "budget-test")["config"]
     assert value["hidden"]["vllm"]["capture_budget_bytes"] is None
+
+
+def test_logprob_only_plugin_installs_native_receipts_without_hidden_rpcs(monkeypatch):
+    plugin = DyConCapturePlugin.__new__(DyConCapturePlugin)
+    plugin.capture_hidden_states = False
+    plugin.control_only = False
+    plugin.control_url = "http://127.0.0.1:1"
+    attached = []
+    monkeypatch.setattr(plugin, "_attach_admission", lambda: attached.append(plugin.engine))
+    engine = object()  # No hidden RPC or layer attributes exist on this engine.
+
+    async def exercise():
+        await plugin.init_state(engine, None, None)
+        await plugin.drain_once()
+
+    asyncio.run(exercise())
+    assert attached == [engine]

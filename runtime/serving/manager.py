@@ -87,7 +87,7 @@ class ServingManager:
             from runtime.steering.easysteer.payload import steering_payload
 
             algorithms.update(v["algorithm"] for v in steering_payload(cfg)["vectors"])
-        if cap.get("enabled"):
+        if cap.get("enabled") and cap.get("hidden_states_enabled", True):
             algorithms.add("direct")
             sizes = sorted(
                 {n for n in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024] if n <= s["max_num_seqs"]}
@@ -165,7 +165,7 @@ class ServingManager:
                 check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 check.bind((endpoint.hostname, port))
             root = Path(cfg["project_root"])
-            if capture_cfg.get("enabled"):
+            if capture_cfg.get("enabled") and capture_cfg.get("hidden_states_enabled", True):
                 model_config = json.loads((Path(cfg["model"]["path"]) / "config.json").read_text())
                 architectures = model_config.get("architectures", [])
                 is_qwen_gdn = model_config.get("model_type") in {
@@ -202,7 +202,7 @@ class ServingManager:
                 self.capture_server = self.capture_owner.capture_server
                 self.capture_token_inventory = self.capture_owner.capture_token_inventory
             elif capture_cfg.get("enabled"):
-                if not capture_cfg.get("layers"):
+                if capture_cfg.get("hidden_states_enabled", True) and not capture_cfg.get("layers"):
                     raise ValueError("Online capture requires capture.layers to be configured")
                 inventory_code = (
                     "import json,sys; from transformers import AutoTokenizer; "
@@ -261,6 +261,7 @@ class ServingManager:
                 ).start()
             env = dict(os.environ)
             env.pop("DYCON_GENERATION_ENTROPY", None)
+            env["DYCON_CAPTURE_HIDDEN_STATES"] = "1" if capture_cfg.get("hidden_states_enabled", True) else "0"
             key_steps = cfg.get("key_steps") or {}
             if key_steps.get("mode") == "source" and key_steps.get("record_entropy", True):
                 env["DYCON_GENERATION_ENTROPY"] = "1"
@@ -382,6 +383,8 @@ class ServingManager:
                     "runtime_sha256": sha256(root / "vendor/easysteer-runtime.json"),
                     "capture": {
                         "enabled": bool(capture_cfg.get("enabled")),
+                        "hidden_states_enabled": bool(capture_cfg.get("enabled") and capture_cfg.get("hidden_states_enabled", True)),
+                        "logprobs_enabled": bool(raw_options.get("enabled")),
                         "control_url": self.capture_server.base_url if self.capture_server else None,
                         "graph_mode": capture_cfg.get("graph_mode", "FULL"),
                         "cache_policy": capture_cfg.get("prefix_cache_policy", "safe_boundary"),

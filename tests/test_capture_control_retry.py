@@ -375,3 +375,25 @@ def test_interrupted_retry_requires_explicit_worker_failure(cfg):
     run, _ = prepare(cfg)
     with pytest.raises(ValueError, match='WorkerFailure'):
         request(cfg, run, retry_interrupted=True)
+
+
+def test_selected_accepted_retry_requires_current_attempt_and_preserves_other_results(cfg, monkeypatch):
+    cfg = configure(cfg)
+    run, _ = prepare(cfg, tasks=('a', 'b'))
+    factory, _, _, _ = fake_runtime(monkeypatch, ['Submitted', 'Submitted'])
+    first = run_manifest(cfg, run.name, resume=True, factory=factory)
+    selected = next(outcome for outcome in first.values() if outcome['instance_id'] == 'a')
+    other = next(outcome for outcome in first.values() if outcome['instance_id'] == 'b')
+    key = selected['sample_key']
+    args = dict(exit_statuses=['Submitted'], retry_accepted=True, sample_keys=[key])
+    with pytest.raises(ValueError, match='expected attempts'):
+        request(cfg, run, **args)
+    with pytest.raises(ValueError, match='current attempt changed'):
+        request(cfg, run, expected_attempts={key: 'wrong'}, **args)
+    receipt = request(cfg, run, expected_attempts={key: selected['attempt_id']}, **args)
+    assert [row['sample_key'] for row in receipt['items']] == [key]
+    factory, calls, _, _ = fake_runtime(monkeypatch, ['Submitted'])
+    final = run_manifest(cfg, run.name, resume=True, factory=factory)
+    assert [call[0] for call in calls] == ['a']
+    assert final[key]['attempt_id'] != selected['attempt_id']
+    assert final[other['sample_key']] == other

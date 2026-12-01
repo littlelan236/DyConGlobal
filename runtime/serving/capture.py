@@ -1653,7 +1653,8 @@ class OnlineCaptureController:
         from enrichment.online_trace import reasoning_targets
 
         expected, observed = set(), set()
-        for native_id in native_ids:
+        hidden_states = self.config.get("hidden_states_enabled", True)
+        for native_id in native_ids if hidden_states else ():
             receipt = self.request_outputs[native_id]
             targets, _ = reasoning_targets(
                 receipt,

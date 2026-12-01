@@ -324,6 +324,8 @@ def main(argv=None):
     q.add_argument("--exit-status", action="append", default=[])
     q.add_argument("--accepted-capture-partial", action="store_true",
                    help="Also retry accepted samples with partial capture; union with --exit-status")
+    q.add_argument("--retry-accepted", action="store_true",
+                   help="Allow explicitly selected accepted results with matching --expect-attempt")
     q.add_argument("--retry-interrupted", action="store_true",
                    help="With WorkerFailure selection, requeue stopped incomplete attempts without capture recovery")
     q.add_argument("--task-id", action="append", default=[])
@@ -1506,7 +1508,8 @@ def main(argv=None):
             result = request_failed_retry(cfg["project_root"], a.run_id, request_id=a.request_id,
                 exit_statuses=a.exit_status, task_ids=a.task_id, sample_keys=a.sample_key,
                 expected_attempts=dict(v.split('=',1) for v in a.expect_attempt), reason=a.reason,
-                accepted_capture_partial=a.accepted_capture_partial, retry_interrupted=a.retry_interrupted)
+                accepted_capture_partial=a.accepted_capture_partial, retry_interrupted=a.retry_interrupted,
+                retry_accepted=a.retry_accepted)
         elif a.run_command == "show":
             result = show_run(cfg["project_root"], a.run_id)
         elif a.run_command == "status":

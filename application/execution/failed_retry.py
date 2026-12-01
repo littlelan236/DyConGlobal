@@ -161,7 +161,7 @@ def _retry_source(run, item, progress_samples, generation, retry_interrupted):
     return path, read_json(path) if path.exists() else cursor, path.exists()
 
 
-def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=(), sample_keys=(), expected_attempts=None, reason, accepted_capture_partial=False, retry_interrupted=False):
+def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=(), sample_keys=(), expected_attempts=None, reason, accepted_capture_partial=False, retry_interrupted=False, retry_accepted=False):
     root = Path(root).resolve()
     run_id, request_id = identifier(run_id), identifier(request_id)
     if not reason or not reason.strip() or (not exit_statuses and not accepted_capture_partial):
@@ -169,6 +169,10 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
     selectors = {'exit_statuses': sorted(set(exit_statuses)), 'task_ids': sorted(set(task_ids))}
     if accepted_capture_partial:
         selectors['accepted_capture_partial'] = True
+    if retry_accepted:
+        if not sample_keys or set(expected_attempts or {}) != set(sample_keys):
+            raise ValueError('Accepted retries require exact sample keys and expected attempts')
+        selectors['retry_accepted'] = True
     if retry_interrupted:
         if 'WorkerFailure' not in exit_statuses:
             raise ValueError('Interrupted retries require explicit WorkerFailure selection')
@@ -178,8 +182,13 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
         return (accepted_capture_partial and outcome.get('disposition') == 'accepted'
                 and outcome.get('capture_status') == 'partial')
 
+    def accepted_override(outcome):
+        return (retry_accepted and outcome.get('disposition') == 'accepted'
+                and outcome.get('exit_status') in exit_statuses)
+
     def eligible(outcome):
-        return _eligible_failed_retry(outcome, exit_statuses, accepted_capture_partial)
+        return accepted_override(outcome) or _eligible_failed_retry(
+            outcome, exit_statuses, accepted_capture_partial)
 
     expected_attempts = dict(expected_attempts or {})
     if not set(expected_attempts).issubset(set(sample_keys)):
@@ -258,7 +267,9 @@ def request_failed_retry(root, run_id, *, request_id, exit_statuses, task_ids=()
             superseded_attempts = []
             for attempt in sorted((work / 'attempts').glob('*/attempt.json')):
                 value = read_json(attempt)
-                if not eligible(value) and not (partial(outcome) and value.get('disposition') == 'accepted'):
+                supersede_accepted_history = ((partial(outcome) or accepted_override(outcome))
+                                              and value.get('disposition') == 'accepted')
+                if not eligible(value) and not supersede_accepted_history:
                     continue
                 if value.get('sample_key') != item['sample_key']:
                     raise ValueError('Retry attempt sample identity mismatch')

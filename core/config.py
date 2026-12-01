@@ -356,6 +356,7 @@ class CaptureLogprobs(Strict):
 
 class Capture(Strict):
     enabled: bool = False
+    hidden_states_enabled: bool = True
     backend: Literal["easysteer"] = "easysteer"
     mode: Literal["online"] = "online"
     graph_mode: Literal["FULL"] = "FULL"
@@ -389,6 +390,8 @@ class Capture(Strict):
 
     @model_validator(mode="after")
     def raw_logprob_capture(self):
+        if self.enabled and not (self.hidden_states_enabled or self.logprobs.enabled):
+            raise ValueError("Capture requires hidden states or online logprobs")
         if self.logprobs.enabled:
             if not self.enabled or not self.export.enabled:
                 raise ValueError("capture.logprobs requires persisted native capture")
@@ -689,7 +692,8 @@ class Config(Strict):
                 and not self.parallel.dynamic_branch_admission
                 and self.parallel.max_inflight_branches < self.parallel.branch_count):
             raise ValueError("parallel capacity must accommodate one decision")
-        if self.parallel.enabled and self.parallel.branch_count > 1 and not self.capture.enabled:
+        if (self.parallel.enabled and self.parallel.branch_count > 1
+                and not (self.capture.enabled and self.capture.hidden_states_enabled)):
             raise ValueError("parallel rollout requires online capture for branch hidden")
         if self.parallel.enabled and self.parallel.branch_count > 1:
             if not self.capture.export.enabled or "think_close" not in self.capture.anchors:

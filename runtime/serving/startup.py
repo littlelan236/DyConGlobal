@@ -152,6 +152,23 @@ def check_tool_chain(cfg, run_id, task, factory, runtime):
             if finalized["capture_status"] != "complete":
                 raise ValueError("Startup capture is not published and complete")
             source = controller.spool.nas if controller.spool else controller.export_root
+            if not cfg["capture"].get("hidden_states_enabled", True):
+                from core.io import owned_path
+                from hidden.artifacts import response_records
+
+                responses = [response for _, _, response in response_records(read_json(path))]
+                if not responses:
+                    raise ValueError("Startup logprob capture has no model response")
+                for response in responses:
+                    native = read_json(owned_path(source, response["ledger_ref"]))
+                    raw = native.get("raw_t1_probability") or {}
+                    if (raw.get("status") != "sealed" or raw.get("count") != len(native["output_token_ids"])
+                            or owned_path(source, raw["locator"]).stat().st_size != raw["count"] * 4):
+                        raise ValueError("Startup raw logprobs are missing or incomplete")
+                receipt.update(passed=True, capture_status="complete", logprobs_enabled=True,
+                               events=0, source_root=str(source), session_id=sid)
+                write_json(out / "receipt.json", receipt)
+                return receipt
             rows = [row for _, row in event_records(source) if row["session_id"] == sid]
             anchors = {r["anchor"] for r in rows}
             if not set(cfg["capture"]["anchors"]) <= anchors:

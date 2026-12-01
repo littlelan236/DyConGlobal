@@ -41,11 +41,13 @@ def capture_rows_need_processing(raw, export_enabled, scoring_enabled):
 class DyConCapturePlugin:
     name = "dycon_capture"
     required_tasks = None
+    capture_hidden_states = True
 
     def __init__(self):
         self.engine = None
         self.task: asyncio.Task | None = None
         self.control_url = os.environ.get("DYCON_CAPTURE_CONTROL_URL")
+        self.capture_hidden_states = os.environ.get("DYCON_CAPTURE_HIDDEN_STATES", "1") == "1"
         self.control_only = os.environ.get('DYCON_REQUEST_CONTROL_ONLY') == '1'
         self.staging = Path(os.environ.get("DYCON_CAPTURE_STAGING_ROOT", "hidden/online/staging"))
         self.layers = json.loads(os.environ.get("DYCON_CAPTURE_LAYERS", "[]"))
@@ -329,6 +331,9 @@ class DyConCapturePlugin:
         @app.post("/dycon/capture/engine/mode")
         async def mode(request: Request):
             body = await request.json()
+            if not self.capture_hidden_states:
+                from starlette.exceptions import HTTPException
+                raise HTTPException(409, "Hidden-state capture is disabled")
             method = "start_capture" if body["enabled"] else "stop_capture"
             results = await self.engine.collective_rpc(
                 method, args=(STREAM,), kwargs=self.stream_options if body["enabled"] else {}
@@ -375,12 +380,13 @@ class DyConCapturePlugin:
 
         @app.get("/dycon/capture/engine/status")
         async def status():
-            if self.engine is not None:
+            if self.engine is not None and self.capture_hidden_states and self.control_url:
                 self.worker_statuses = await self.engine.collective_rpc("capture_status", args=(STREAM,))
             return {
                 "enabled": self.engine is not None,
                 "layers": self.layers,
-                "stream": STREAM,
+                "stream": STREAM if self.capture_hidden_states and self.control_url else None,
+                "logprobs_enabled": os.environ.get("DYCON_RAW_T1_ENABLED") == "1",
                 "rows_published": self.rows_published,
                 "control_seconds": self.control_seconds,
                 "receipt_workers": self.receipt_workers,
@@ -408,6 +414,10 @@ class DyConCapturePlugin:
             self._attach_admission()
             return
         if not self.control_url or engine_client is None:
+            return
+        if not self.capture_hidden_states:
+            self.engine = engine_client
+            self._attach_admission()
             return
         if not self.layers:
             raise RuntimeError("DYCON_CAPTURE_LAYERS must contain at least one layer")
@@ -576,7 +586,7 @@ class DyConCapturePlugin:
                 if required is not None and (len(request.prompt_token_ids or []) + required > owner['max_model_len']
                         or request.sampling_params.max_tokens != required):
                     raise ValueError('ContextWindowExceeded: rendered prompt plus frozen output budget exceeds context; output budget cannot be silently reduced')
-            if metadata is None and not self.control_only:
+            if metadata is None and not self.control_only and self.capture_hidden_states:
                 # Missing provenance must not inherit the enabled stream's
                 # selector (e.g. OpenHands condensation and warmup calls).
                 # An empty mapping inherits it, and None disables a filter,
@@ -603,7 +613,7 @@ class DyConCapturePlugin:
                     request.capture_select = {STREAM: SelectSpec(prompt_positions=[-1]).to_wire()}
                 ids = list(request.prompt_token_ids or [])
                 if (
-                    "think_open" in metadata.get("anchors", [])
+                    self.capture_hidden_states and "think_open" in metadata.get("anchors", [])
                     and not metadata.get("replay")
                     and (len(ids) < 2 or ids[-2:] != [248068, 198])
                 ):
@@ -843,6 +853,8 @@ class DyConCapturePlugin:
         self.engine.generate = generate
 
     async def drain_once(self):
+        if not self.capture_hidden_states:
+            return
         async with self.drain_lock:
             raw = await self.engine.collective_rpc("fetch_captured", args=(STREAM,), kwargs={"clear": True})
             executions = await self.engine.collective_rpc("fetch_capture_execution")
@@ -1069,7 +1081,7 @@ class DyConCapturePlugin:
             if self.task is not None:
                 self.task.cancel()
                 await self.task
-            if self.engine is not None and self.control_url:
+            if self.engine is not None and self.control_url and self.capture_hidden_states:
                 async with asyncio.timeout(self.control_seconds):
                     await self.drain_once()
                     await self.engine.collective_rpc("stop_capture", args=(STREAM,), kwargs={})
