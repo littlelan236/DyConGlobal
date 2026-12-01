@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "policy_id": "verified80v2-requests-ca-20261201",
+  "scope": "Use the existing immutable CA resource for requests-1766; patches, required test IDs and verifier remain unchanged",
+  "validation_audit": "port-18984-requests-ca-20261201",
+  "tasks": {
+    "psf__requests-1766": {
+      "requirements": [],
+      "resources": [
+        {
+          "source": "/home/wangtianyi/DyConGlobal/runtime/resources/swebench-requests-ca-20261119-v7/certifi-2026.10.23.pem",
+          "sha256": "2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b",
+          "destination": "/testbed/requests/cacert.pem",
+          "transform": "requests-legacy-ca-v1"
+        }
+      ]
+    }
+  }
+}
